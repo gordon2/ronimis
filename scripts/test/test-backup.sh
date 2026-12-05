@@ -58,6 +58,12 @@ logged() { grep -q -F -e "$1" "$T/out"; }
 leaks() { grep -q -F -e "$FAKE_TOKEN" -e "$FAKE_TOKEN_JSON" -e "$FAKE_TOKEN_URL" -e "$FAKE_SESSION" "$T/out"; }
 curl_called() { [ -s "$T/curl.log" ]; }
 no() { ! "$@"; }
+# A commit as the old backup script made them (its history is already public).
+old_script_commit() { # old_script_commit <repo> <message>
+  GIT_AUTHOR_NAME=gym-backup GIT_AUTHOR_EMAIL=gym-backup@ronimis.local \
+    GIT_COMMITTER_NAME=gym-backup GIT_COMMITTER_EMAIL=gym-backup@ronimis.local \
+    git -C "$1" commit -q -m "$2"
+}
 
 echo "  -- switch from the old 'data' working copy"
 mkrepo "$T/data.git" "100644:gym-stats-20251003.csv:csv" "100644:gym-stats-20251004.csv:csv"
@@ -67,7 +73,7 @@ git -C "$BKD" branch -q -m main data
 git -C "$BKD" remote set-url origin "$OLD_SSH"
 csv_lines 20251005 > "$BKD/gym-stats-20251005.csv"
 git -C "$BKD" add gym-stats-20251005.csv
-git -C "$BKD" commit -q -m "Backup (made before the switch)"
+old_script_commit "$BKD" "Backup 2025-10-05 03:30"
 local_before=$(local_head)
 csv_lines 20251003 > "$RTD/gym-stats-20251003.csv"
 csv_lines 20251004 5 > "$RTD/gym-stats-20251004.csv"
@@ -153,6 +159,7 @@ echo "  -- secrets the way the collector reads gym-config.env (source), and odd 
 cp "$RTD/gym-config.env" "$T/config.saved"
 head_before=$(remote_head "$T/data.git")
 # config line | text that must be caught in an added line
+BS=$'\\' # one backslash (for the JSON escape forms below)
 odd_cases=(
   'API_TOKEN="zzzSECRET9876" # primary|zzzSECRET9876'
   'API_TOKEN="esc\$aped12345"|esc$aped12345'
@@ -160,14 +167,25 @@ odd_cases=(
   'API_TOKEN=unquoted\ blank-1234|unquoted blank-1234'
   'API_TOKEN=pässwörd12345|p%C3%A4ssw%C3%B6rd12345'
   'API_TOKEN=pässwörd12345|p%c3%a4ssw%c3%b6rd12345'
+  'API_TOKEN=Zq7Secret0042;|Zq7Secret0042'
+  'API_TOKEN=Zq7Secret0042&|Zq7Secret0042'
+  'API_TOKEN=Zq7Secret0042|cat|Zq7Secret0042'
+  "API_TOKEN=\$'Zq7Secret0042'|Zq7Secret0042"
+  "API_TOKEN=\$'Zq7\\tSecret0042'|Zq7"$'\t'"Secret0042"
+  "API_TOKEN=Zq7Sécret0042|Zq7S${BS}u00e9cret0042"
+  "API_TOKEN=Zq7Sécret0042|Zq7S${BS}u00E9cret0042"
+  "API_TOKEN=Zq7€Secret0042|Zq7${BS}u20acSecret0042"
+  "API_TOKEN=Zq7/S€cret0042|Zq7${BS}/S${BS}u20ACcret0042"
+  "API_TOKEN=Zq7😀Secret0042|Zq7${BS}ud83d${BS}ude00Secret0042"
 )
+# (the needle is after the last |, the config line may hold | itself)
 for c in "${odd_cases[@]}"; do
-  printf '%s\n' "${c%%|*}" > "$RTD/gym-config.env"
-  needle=${c#*|}
+  printf '%s\n' "${c%|*}" > "$RTD/gym-config.env"
+  needle=${c##*|}
   cp "$T/clean.csv" "$RTD/gym-stats-20260101.csv"
   printf '2026-01-01 11:00:00,+0200,3,T1,error,401,"%s"\n' "$needle" >> "$RTD/gym-stats-20260101.csv"
   run_backup
-  check "config $(printf '%s' "${c%%|*}" | cut -c1-24)…: stops" [ "$RC" -ne 0 ]
+  check "config $(printf '%s' "${c%|*}" | cut -c1-24)… → $(printf '%s' "$needle" | cut -c1-14)…: stops" [ "$RC" -ne 0 ]
   check "  and names the reason" logged "secret check"
   check "  and does not print it" no grep -q -F -e "$needle" "$T/out"
   check "  and pushes nothing" [ "$(remote_head "$T/data.git")" = "$head_before" ]
@@ -182,19 +200,71 @@ for tail in "zz-$FAKE_SESSION" "zz"; do
   check "  and prints no secret value" no leaks
   check "  and pushes nothing" [ "$(remote_head "$T/data.git")" = "$head_before" ]
 done
+# Invalid UTF-8 before a secret, run in a UTF-8 locale: tools must not choke
+# and echo the line.
+cp "$T/clean.csv" "$RTD/gym-stats-20260101.csv"
+printf '2026-01-01 11:00:00,+0200,3,T1,7,success,"\377\376%s"\n' "$FAKE_SESSION" >> "$RTD/gym-stats-20260101.csv"
+export LC_ALL=en_US.UTF-8
+run_backup
+unset LC_ALL
+check "invalid UTF-8 before a secret, UTF-8 locale: stops" [ "$RC" -ne 0 ]
+check "  and names the reason" logged "secret check"
+check "  and prints no secret value" no leaks
+check "  and pushes nothing" [ "$(remote_head "$T/data.git")" = "$head_before" ]
 cp "$T/clean.csv" "$RTD/gym-stats-20260101.csv"
 # 'short' was pushed earlier; keep the file as it is on the remote.
 git -C "$T/data.git" show refs/heads/main:2026/gym-stats-20260101.csv > "$RTD/gym-stats-20260101.csv"
 
-echo "  -- tree check before every push, also for commits made elsewhere"
+echo "  -- every outgoing commit is checked, not only the end points"
+base=$(local_head)
+reset_wc() { git -C "$BKD" reset -q --hard "$base"; }
+outgoing_case() { # outgoing_case <description> <expected log text>
+  run_backup
+  check "$1: not pushed" [ "$RC" -ne 0 ]
+  check "  with a log line" logged "$2"
+  check "  and prints no secret value" no leaks
+  check "  and the remote is unchanged" [ "$(remote_head "$T/data.git")" = "$head_before" ]
+  # Undo a wrong push, so each case stands on its own.
+  git -C "$T/data.git" update-ref refs/heads/main "$head_before"
+  git -C "$BKD" update-ref "refs/remotes/origin/main" "$head_before"
+  reset_wc
+}
+# A symlink and a secret added, then taken out again: the end points look clean.
 ln -s /etc/hosts "$BKD/2026/gym-stats-20260130.csv"
-git -C "$BKD" add 2026/gym-stats-20260130.csv
-git -C "$BKD" commit -q -m "made by hand"
-run_backup
-check "a symlink committed by hand is not pushed" [ "$RC" -ne 0 ]
-check "  with a log line" logged "not a regular file"
-check "  and the remote is unchanged" [ "$(remote_head "$T/data.git")" = "$head_before" ]
-git -C "$BKD" reset -q --hard HEAD~1
+printf 'x,"%s"\n' "$FAKE_SESSION" >> "$BKD/2026/gym-stats-20260101.csv"
+git -C "$BKD" add -A
+old_script_commit "$BKD" "Backup 2026-01-30 03:30"
+git -C "$BKD" rm -q 2026/gym-stats-20260130.csv
+git -C "$BKD" checkout -q "$base" -- 2026/gym-stats-20260101.csv
+old_script_commit "$BKD" "Backup 2026-01-30 04:30"
+outgoing_case "a symlink and a secret in a commit reverted later" "not a regular file"
+printf 'x,"%s"\n' "$FAKE_SESSION" >> "$BKD/2026/gym-stats-20260101.csv"
+git -C "$BKD" add -A
+old_script_commit "$BKD" "Backup 2026-01-30 03:30"
+git -C "$BKD" checkout -q "$base" -- 2026/gym-stats-20260101.csv
+old_script_commit "$BKD" "Backup 2026-01-30 04:30"
+outgoing_case "a secret in a commit reverted later" "secret check"
+csv_lines 20260131 > "$BKD/2026/gym-stats-20260131.csv"
+git -C "$BKD" add -A
+old_script_commit "$BKD" "Backup $FAKE_SESSION"
+outgoing_case "a secret in a commit message" "message of commit"
+csv_lines 20260131 > "$BKD/2026/gym-stats-20260131.csv"
+git -C "$BKD" add -A
+git -C "$BKD" commit -q -m "by hand"
+outgoing_case "a commit by someone else" "not made by the backup script"
+csv_lines 20260131 > "$BKD/2026/gym-stats-20260131.csv"
+git -C "$BKD" add -A
+GIT_AUTHOR_NAME=ronimis-backup GIT_AUTHOR_EMAIL=backup@ronimis.invalid GIT_COMMITTER_NAME=ronimis-backup GIT_COMMITTER_EMAIL=backup@ronimis.invalid \
+  GIT_AUTHOR_DATE="2026-01-31T10:00:00+0200" git -C "$BKD" commit -q -m "Update gym stats"
+outgoing_case "a commit with a local time zone" "non-UTC"
+git -C "$BKD" checkout -q -b side
+csv_lines 20260131 > "$BKD/2026/gym-stats-20260131.csv"
+git -C "$BKD" add -A
+old_script_commit "$BKD" "side"
+git -C "$BKD" checkout -q main
+git -C "$BKD" merge -q --no-ff --no-edit side 2> /dev/null
+git -C "$BKD" branch -q -D side
+outgoing_case "a merge commit" "single-parent"
 
 echo "  -- token file"
 csv_lines 20260102 > "$RTD/gym-stats-20260102.csv"
@@ -308,6 +378,14 @@ check "without the deploy key file the run stops" [ "$RC" -ne 0 ]
 check "  with a log line" logged "deploy key"
 check "  and commits nothing" [ "$(local_head)" = "$local_before" ]
 mv "$T/key.away" "$H/.ssh/ronimis_data_deploy"
+
+echo "  -- a config without long secret values"
+cp "$RTD/gym-config.env" "$T/config.saved2"
+printf 'XSRF_TOKEN=short\nLOCATIONS="1:Hipodroom"\n' > "$RTD/gym-config.env"
+run_backup
+check "a config with only short values: the run succeeds" [ "$RC" -eq 0 ]
+check "  and the commit is pushed" [ "$(remote_head "$T/data2.git")" = "$(local_head)" ]
+cp "$T/config.saved2" "$RTD/gym-config.env"
 
 echo "  -- ssh uses the deploy key only (ssh -G, no connection)"
 line=$(grep "^export GIT_SSH_COMMAND=" "$ROOT/backup.sh")

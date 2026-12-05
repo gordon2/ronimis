@@ -93,6 +93,9 @@ by `deploy-local.sh`) runs it at load and every hour. Each run:
 - refuses to commit or push if the new lines contain a value from
   `gym-config.env` or credential-looking text (the log names only the pattern
   and the file) — the uploads then stay stopped until someone looks;
+- before a push, checks every outgoing commit on its own: a single parent, made
+  by the upload script, only regular CSV files in the expected places, and no
+  such text in its new lines or its message;
 - pushes with its own deploy key only (`~/.ssh/ronimis_data_deploy`, never a
   personal key, never `--force`), and retries a failed push on the next run;
 - stops if the data repository's history is not an ancestor of the local one;

@@ -13,7 +13,8 @@
 #      as one commit and only when something changed;
 #   3. refuses the commit and the push if the added lines contain a secret value
 #      from gym-config.env or a credential-looking pattern (nothing is printed
-#      but the pattern name and the file);
+#      but the pattern name and the file); before a push, every outgoing
+#      commit is checked on its own (author, tree, added lines, message);
 #   4. pushes with its own deploy key only, never with a personal key and never
 #      with --force, also re-trying a push that failed earlier;
 #   5. after a successful push, triggers the site build (workflow_dispatch)
@@ -37,6 +38,10 @@ SECRET_KEYS=" API_TOKEN API_KEY PHPSESSID XSRF_TOKEN LARAVEL_SESSION "
 
 # UTC and a fixed message: commits do not reveal the machine's time zone.
 export TZ=UTC
+# Byte semantics everywhere: in a UTF-8 locale awk dies on invalid bytes and
+# prints the offending line (with whatever secret is in it), and grep skips
+# such lines.
+export LC_ALL=C
 # No user or system git config, no prompts, a neutral identity.
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 GIT_LITERAL_PATHSPECS=1
 export GIT_AUTHOR_NAME=ronimis-backup GIT_AUTHOR_EMAIL=backup@ronimis.invalid
@@ -112,9 +117,10 @@ check_tree() {
 }
 
 # shell_word <text>: the value the shell gives an assignment's right-hand side
-# (the collector reads gym-config.env with `source`): quotes removed,
-# backslash escapes applied, cut at the first unquoted blank (a comment or
-# anything after it). Variable expansion is not emulated. Result in WORD.
+# (the collector reads gym-config.env with `source`): quotes ('', "", $'',
+# $"") removed, backslash escapes applied, cut at the first unquoted blank or
+# shell operator (; & | < > ( ), so a comment or a following command cannot
+# hide the value). Variable expansion is not emulated. Result in WORD.
 shell_word() {
   local s=$1 q="" c n i=0
   WORD=""
@@ -122,13 +128,31 @@ shell_word() {
     c=${s:i:1}
     if [ -z "$q" ]; then
       case $c in
-        [[:space:]]) break ;;
+        [[:space:]] | ';' | '&' | '|' | '<' | '>' | '(' | ')') break ;;
         \' | \") q=$c ;;
+        \$) n=${s:i+1:1}
+            case $n in
+              \') q=A; i=$((i + 1)) ;;
+              \") q=\"; i=$((i + 1)) ;;
+              *) WORD+=$c ;;
+            esac ;;
         \\) i=$((i + 1)); WORD+=${s:i:1} ;;
         *) WORD+=$c ;;
       esac
     elif [ "$q" = "'" ]; then
       if [ "$c" = "'" ]; then q=""; else WORD+=$c; fi
+    elif [ "$q" = A ]; then
+      case $c in
+        \') q="" ;;
+        \\) i=$((i + 1)); n=${s:i:1}
+            case $n in
+              n) WORD+=$'\n' ;;
+              t) WORD+=$'\t' ;;
+              r) WORD+=$'\r' ;;
+              *) WORD+=$n ;;
+            esac ;;
+        *) WORD+=$c ;;
+      esac
     else
       case $c in
         \") q="" ;;
@@ -144,16 +168,61 @@ shell_word() {
   done
 }
 
+# json_u <value> <hex format %04x|%04X>: the JSON string body with every
+# non-ASCII character as \uXXXX (surrogate pairs above U+FFFF), the way PHP's
+# json_encode writes it by default. Result in JU.
+json_u() {
+  local val=$1 fmt=$2 i=0 k j b c cp h LC_ALL=C
+  JU=""
+  while [ "$i" -lt "${#val}" ]; do
+    printf -v b '%d' "'${val:i:1}"
+    b=$(((b + 256) % 256))
+    if [ "$b" -lt 128 ]; then
+      c=${val:i:1}
+      case $c in
+        \\ | \") JU+="\\$c" ;;
+        *) JU+=$c ;;
+      esac
+      i=$((i + 1))
+      continue
+    fi
+    if [ "$b" -ge 240 ]; then cp=$((b & 7)) k=3
+    elif [ "$b" -ge 224 ]; then cp=$((b & 15)) k=2
+    elif [ "$b" -ge 192 ]; then cp=$((b & 31)) k=1
+    else cp=$b k=0
+    fi
+    for ((j = 1; j <= k; j++)); do
+      printf -v c '%d' "'${val:i+j:1}"
+      cp=$(((cp << 6) | (((c + 256) % 256) & 63)))
+    done
+    if [ "$cp" -gt 65535 ]; then
+      cp=$((cp - 65536))
+      printf -v h "\\\\u$fmt\\\\u$fmt" $((55296 + (cp >> 10))) $((56320 + (cp & 1023)))
+    else
+      printf -v h "\\\\u$fmt" "$cp"
+    fi
+    JU+=$h
+    i=$((i + 1 + k))
+  done
+}
+
 # emit_forms <value>: the value with its JSON- and URL-escaped forms, one per
 # line, if it is at least 8 characters long.
 emit_forms() {
-  local val=$1 v i c d h u="" l="" LC_ALL=C
+  local val=$1 v i c d h u="" l="" fmt LC_ALL=C
   [ ${#val} -ge 8 ] || return 0
   printf '%s\n' "$val"
   v=${val//\\/\\\\}
   v=${v//\"/\\\"}
   printf '%s\n' "$v"
   printf '%s\n' "${v//\//\\/}"
+  case $val in
+    *[![:print:][:space:]]*)
+      for fmt in %04x %04X; do
+        json_u "$val" "$fmt"
+        printf '%s\n%s\n' "$JU" "${JU//\//\\/}"
+      done ;;
+  esac
   for ((i = 0; i < ${#val}; i++)); do
     c=${val:i:1}
     case $c in
@@ -196,35 +265,85 @@ secret_values() {
   done < "$CONFIG"
 }
 
-# check_secrets <diff selector...>: the added lines of `git diff <selector>`
-# must contain no secret value and no credential pattern; otherwise stop.
-check_secrets() {
-  local f p nvals hits=0
-  [ -f "$CONFIG" ] || die "$CONFIG not found: cannot check for secrets, not pushing"
-  nvals=$(secret_values | wc -l | tr -d ' ')
+# secret_values without empty lines: an empty pattern would match every line.
+secret_patterns() { secret_values | { grep -v -x -e '' || true; }; }
+
+# scan_text <file> <label>: count (in HITS) and log what in <file> looks like
+# a secret: NUL or \001 bytes, a value from gym-config.env, a credential
+# pattern. Logs only the label and the pattern name, never the content.
+HITS=0
+NVALS=0
+scan_text() {
+  local file=$1 label=$2 p
+  if grep -q "$(printf '\001')" "$file" 2> /dev/null; then
+    log "secret check: NUL or control byte in $label"
+    HITS=$((HITS + 1))
+  fi
+  if [ "$NVALS" -gt 0 ] && grep -q -F -f <(secret_patterns) "$file" 2> /dev/null; then
+    log "secret check: a value from gym-config.env in $label"
+    HITS=$((HITS + 1))
+  fi
+  for p in "${PATTERNS[@]}"; do
+    if grep -q -i -F -e "$p" "$file" 2> /dev/null; then
+      log "secret check: pattern '$p' in $label"
+      HITS=$((HITS + 1))
+    fi
+  done
+}
+
+# scan_diff <diff selector...>: scan the added lines of `git diff <selector>`,
+# file by file.
+scan_diff() {
+  local f
   g diff --no-renames --name-only -z "$@" > "$tmpd/files"
   while IFS= read -r -d '' f; do
     # awk would cut a line at a NUL byte and hide the rest of it: NUL becomes
-    # \001 first, and either byte in an added line stops the run (a CSV of
-    # counts never holds one).
-    g diff --no-renames --text -U0 "$@" -- "$f" | LC_ALL=C tr '\000' '\001' |
-      awk '/^@@/ { h = 1; next } h && /^\+/ { print substr($0, 2) }' > "$tmpd/added"
-    if LC_ALL=C grep -q "$(printf '\001')" "$tmpd/added"; then
-      log "secret check: NUL or control byte in $(safe "$f")"
-      hits=$((hits + 1))
-    fi
-    if [ "$nvals" -gt 0 ] && grep -q -F -f <(secret_values) "$tmpd/added"; then
-      log "secret check: a value from gym-config.env in $(safe "$f")"
-      hits=$((hits + 1))
-    fi
-    for p in "${PATTERNS[@]}"; do
-      if grep -q -i -F -e "$p" "$tmpd/added"; then
-        log "secret check: pattern '$p' in $(safe "$f")"
-        hits=$((hits + 1))
-      fi
-    done
+    # \001 first, and scan_text stops on either byte (a CSV of counts never
+    # holds one).
+    g diff --no-renames --text -U0 "$@" -- "$f" | tr '\000' '\001' |
+      awk '/^@@/ { h = 1; next } h && /^\+/ { print substr($0, 2) }' > "$tmpd/added" 2> /dev/null
+    scan_text "$tmpd/added" "$(safe "$f")"
   done < "$tmpd/files"
-  [ "$hits" -eq 0 ] || die "secret check failed: nothing is pushed until the owner has looked"
+}
+
+secret_check_start() {
+  [ -f "$CONFIG" ] || die "gym-config.env not found: cannot check for secrets, not pushing"
+  NVALS=$(secret_patterns | wc -l | tr -d ' ')
+  HITS=0
+}
+secret_check_end() {
+  [ "$HITS" -eq 0 ] || die "secret check failed: nothing is pushed until the owner has looked"
+}
+
+# check_outgoing: every commit about to be pushed (origin/main..HEAD), one by
+# one, not just the end points: a single parent; an author and committer that
+# are this script (UTC dates) or the older backup script whose history is
+# already public; a tree that passes check_tree; added lines and the commit
+# message free of secrets. HEAD's tree must be in the year layout.
+check_outgoing() {
+  local c n ident ad cd
+  g rev-list --reverse "refs/remotes/origin/$BRANCH..HEAD" > "$tmpd/outgoing"
+  secret_check_start
+  while read -r c; do
+    n=$(g rev-list --parents -n 1 "$c" | wc -w | tr -d ' ')
+    [ "$n" -eq 2 ] || die "commit ${c:0:12} is not a plain single-parent commit: not pushing"
+    ident=$(g log -1 --format='%an <%ae>|%cn <%ce>' "$c")
+    ad=$(g log -1 --format='%ad|%cd' --date=format:%z "$c")
+    case $ident in
+      "ronimis-backup <backup@ronimis.invalid>|ronimis-backup <backup@ronimis.invalid>")
+        [ "$ad" = "+0000|+0000" ] || die "commit ${c:0:12} has non-UTC dates: not pushing" ;;
+      "gym-backup <gym-backup@ronimis.local>|gym-backup <gym-backup@ronimis.local>") ;;
+      *) die "commit ${c:0:12} was not made by the backup script: not pushing" ;;
+    esac
+    g ls-tree -r -l -z --full-tree "$c" > "$tmpd/tree"
+    check_tree "$tmpd/tree" 1
+    scan_diff "$c^" "$c"
+    g log -1 --format=%B "$c" | tr '\000' '\001' > "$tmpd/message"
+    scan_text "$tmpd/message" "the message of commit ${c:0:12}"
+  done < "$tmpd/outgoing"
+  secret_check_end
+  g ls-tree -r -l -z --full-tree HEAD > "$tmpd/tree"
+  check_tree "$tmpd/tree" 0
 }
 
 dispatch() {
@@ -351,7 +470,9 @@ if g diff --cached --quiet; then
 else
   g ls-tree -r -l -z --full-tree "$(g write-tree)" > "$tmpd/tree"
   check_tree "$tmpd/tree" 0
-  check_secrets --cached
+  secret_check_start
+  scan_diff --cached
+  secret_check_end
   g commit --quiet --no-verify -m "$COMMIT_MESSAGE"
   newcommit=1
   log "committed"
@@ -367,11 +488,9 @@ ahead=$(g rev-list --count "refs/remotes/origin/$BRANCH..HEAD")
 if [ "$ahead" -eq 0 ]; then
   exit 0
 fi
-# Everything that is about to become public, including commits made before
-# these checks existed or outside this script.
-g ls-tree -r -l -z --full-tree HEAD > "$tmpd/tree"
-check_tree "$tmpd/tree" 0
-check_secrets "refs/remotes/origin/$BRANCH" HEAD
+# Everything that is about to become public, commit by commit, including
+# commits made before these checks existed or outside this script.
+check_outgoing
 g push --quiet origin "HEAD:refs/heads/$BRANCH" || die "push failed; retried next run"
 log "pushed $ahead commit(s)$([ "$newcommit" = 1 ] || echo ' (retry)')"
 dispatch
