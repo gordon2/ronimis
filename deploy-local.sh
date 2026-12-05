@@ -12,16 +12,25 @@ RT="$HOME/Library/Application Support/ronimis"
 AGENTS="$HOME/Library/LaunchAgents"
 LOGS="$HOME/Library/Logs"
 PORT="8822"   # single source of truth: the server plist below and the smoke test both use it
+ADDR="127.0.0.1:$PORT"   # the server only listens on this machine
+# Static files the pages need (contract K4). Files that do not exist yet are skipped.
+STATIC="dashboard.html busyness.html manifest.json icon.svg icon-192.png icon-512.png theme.js dashboard.js busyness.js vendor/chart.umd.min.js vendor/chartjs-adapter-date-fns.bundle.min.js vendor/chartjs-plugin-annotation.min.js"
 mkdir -p "$RT" "$AGENTS" "$LOGS"
 
 echo "Building gym-server..."
-go build -o gym-server server.go
+go build -o gym-server .
 
 echo "Copying code + config to runtime ($RT)..."
 # Keep the currently-deployed binary so a failed smoke test can roll back to it.
 if [ -e "$RT/gym-server" ]; then cp "$RT/gym-server" "$RT/gym-server.prev"; fi
-cp gym-server gym-stats-collector.sh gym-config.env dashboard.html busyness.html manifest.json icon.svg icon-192.png icon-512.png backup.sh "$RT"/
+cp gym-server gym-stats-collector.sh backup.sh "$RT"/
 chmod +x "$RT/gym-stats-collector.sh" "$RT/backup.sh"
+# The API token: readable by this user only, also when an older install left it 644.
+install -m 600 gym-config.env "$RT/gym-config.env"
+mkdir -p "$RT/vendor"
+for f in $STATIC; do
+  if [ -f "$f" ]; then cp "$f" "$RT/$f"; else echo "  (skipping $f: not in this checkout yet)"; fi
+done
 
 # Seed existing CSVs on first install; never clobber live data on later runs.
 for f in gym-stats-*.csv; do [ -e "$RT/$f" ] || cp "$f" "$RT/" 2>/dev/null || true; done
@@ -50,7 +59,7 @@ cat > "$AGENTS/com.ronimis.gym-server.plist" <<EOF
 <plist version="1.0">
 <dict>
     <key>Label</key><string>com.ronimis.gym-server</string>
-    <key>ProgramArguments</key><array><string>$RT/gym-server</string><string>$PORT</string></array>
+    <key>ProgramArguments</key><array><string>$RT/gym-server</string><string>-addr</string><string>$ADDR</string></array>
     <key>WorkingDirectory</key><string>$RT</string>
     <key>RunAtLoad</key><true/>
     <key>KeepAlive</key><true/>
@@ -70,7 +79,7 @@ cat > "$AGENTS/com.ronimis.gym-backup.plist" <<EOF
     <key>WorkingDirectory</key><string>$RT</string>
     <key>EnvironmentVariables</key><dict><key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string></dict>
     <key>RunAtLoad</key><true/>
-    <key>StartCalendarInterval</key><dict><key>Hour</key><integer>3</integer><key>Minute</key><integer>30</integer></dict>
+    <key>StartInterval</key><integer>3600</integer>
     <key>StandardOutPath</key><string>$LOGS/ronimis-gym-backup.log</string>
     <key>StandardErrorPath</key><string>$LOGS/ronimis-gym-backup.log</string>
 </dict>
@@ -99,29 +108,52 @@ for L in com.ronimis.gym-stats-collector com.ronimis.gym-server com.ronimis.gym-
   fi
 done
 
-# Smoke test: a wrong binary (e.g. one lacking these routes) or a crash-loop is
-# caught here at deploy time instead of surfacing later as a dead dashboard.
-echo "Smoke-testing http://localhost:$PORT ..."
-sc=""; bc=""
-for _ in $(seq 1 15); do
-  sc=$(curl -s -o /dev/null -w "%{http_code}" --max-time 3 "http://localhost:$PORT/status" || true)
-  bc=$(curl -s -o /dev/null -w "%{http_code}" --max-time 3 "http://localhost:$PORT/busyness-data" || true)
-  if [ "$sc" = "200" ] && [ "$bc" = "200" ]; then break; fi
-  sleep 1
-done
+# Smoke test: a wrong binary (e.g. one lacking these routes), a crash-loop or a
+# server listening beyond this machine is caught here at deploy time instead of
+# surfacing later as a dead dashboard.
+BASE="http://$ADDR"
+SMOKE_PATHS="/status /busyness-data /data/mode.json /data/index.json"
+smoke() {
+  result=""
+  for p in $SMOKE_PATHS; do
+    code=$(curl -s -o /dev/null -w "%{http_code}" --max-time 3 "$BASE$p" || true)
+    result="$result $p=$code"
+    [ "$code" = "200" ] || return 1
+  done
+  return 0
+}
+# Every listening socket on the port must be on 127.0.0.1.
+only_loopback() {
+  listeners=$(lsof -nP -iTCP:"$PORT" -sTCP:LISTEN -Fn 2>/dev/null | sed -n 's/^n//p')
+  [ -n "$listeners" ] || return 1
+  ! printf '%s\n' "$listeners" | grep -qv "^127\.0\.0\.1:$PORT\$"
+}
+wait_smoke() {
+  for _ in $(seq 1 30); do
+    if smoke; then return 0; fi
+    sleep 1
+  done
+  return 1
+}
 
-if [ "$sc" = "200" ] && [ "$bc" = "200" ]; then
+echo "Smoke-testing $BASE ..."
+if wait_smoke && only_loopback; then
   rm -f "$RT/gym-server.prev"
-  echo "Smoke test passed (/status and /busyness-data → 200)."
-  echo "Done. Dashboard: http://localhost:$PORT/dashboard.html"
-else
-  echo "!! SMOKE TEST FAILED (/status=$sc /busyness-data=$bc)" >&2
-  if [ -e "$RT/gym-server.prev" ]; then
-    cp "$RT/gym-server.prev" "$RT/gym-server"
-    launchctl kickstart -k "gui/$(id -u)/com.ronimis.gym-server"
-    echo "Rolled back to the previous binary and restarted the service." >&2
-  else
-    echo "No previous binary to roll back to (first install?) — check $LOGS/ronimis-gym-server.log" >&2
-  fi
-  exit 1
+  echo "Smoke test passed (${result# }; listening on $ADDR only)."
+  echo "Done. Dashboard: $BASE/dashboard.html"
+  exit 0
 fi
+
+echo "!! SMOKE TEST FAILED (${result# }; listeners: ${listeners:-none})" >&2
+if [ -e "$RT/gym-server.prev" ]; then
+  cp "$RT/gym-server.prev" "$RT/gym-server"
+  launchctl kickstart -k "gui/$(id -u)/com.ronimis.gym-server"
+  if wait_smoke && only_loopback; then
+    echo "Rolled back to the previous binary; it passes the smoke test." >&2
+    exit 1
+  fi
+fi
+# Nothing that passes: stop the server rather than leave a broken or exposed one running.
+launchctl bootout "gui/$(id -u)/com.ronimis.gym-server" 2>/dev/null || true
+echo "!! The dashboard server is stopped. Check $LOGS/ronimis-gym-server.log and re-run this script." >&2
+exit 1

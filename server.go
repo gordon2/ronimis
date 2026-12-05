@@ -2,25 +2,24 @@ package main
 
 import (
 	"archive/zip"
-	"encoding/csv"
 	"encoding/json"
+	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"log"
 	"math"
+	"mime"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
-	"sort"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
-)
-
-var (
-	rangeCacheMu sync.Mutex
-	rangeCache   = map[string][]Dataset{}
 )
 
 type DataPoint struct {
@@ -70,114 +69,6 @@ type BusynessResponse struct {
 	From        string             `json:"from"`
 	To          string             `json:"to"`
 	Readings    int                `json:"readings"`
-}
-
-func findLatestCSV() (string, error) {
-	files, err := filepath.Glob("gym-stats-*.csv")
-	if err != nil {
-		return "", err
-	}
-
-	if len(files) == 0 {
-		return "", fmt.Errorf("no CSV files found matching gym-stats-*.csv")
-	}
-
-	// Find the most recently modified file
-	var latestFile string
-	var latestTime time.Time
-
-	for _, file := range files {
-		info, err := os.Stat(file)
-		if err != nil {
-			continue
-		}
-
-		if info.ModTime().After(latestTime) {
-			latestTime = info.ModTime()
-			latestFile = file
-		}
-	}
-
-	return latestFile, nil
-}
-
-func findCSVFilesInRange(fromDate, toDate string) ([]string, error) {
-	files, err := filepath.Glob("gym-stats-*.csv")
-	if err != nil {
-		return nil, err
-	}
-
-	if len(files) == 0 {
-		return nil, fmt.Errorf("no CSV files found matching gym-stats-*.csv")
-	}
-
-	// Parse date range
-	from, err := time.Parse("2006-01-02", fromDate)
-	if err != nil {
-		return nil, fmt.Errorf("invalid from date format: %v", err)
-	}
-	to, err := time.Parse("2006-01-02", toDate)
-	if err != nil {
-		return nil, fmt.Errorf("invalid to date format: %v", err)
-	}
-
-	var filteredFiles []string
-	for _, file := range files {
-		// Extract date from filename (gym-stats-YYYYMMDD.csv)
-		basename := filepath.Base(file)
-		if len(basename) < 20 { // gym-stats-YYYYMMDD.csv = 20 chars minimum
-			continue
-		}
-
-		dateStr := basename[10:18] // Extract YYYYMMDD
-		fileDate, err := time.Parse("20060102", dateStr)
-		if err != nil {
-			continue
-		}
-
-		// Check if file date is within range (inclusive)
-		if (fileDate.Equal(from) || fileDate.After(from)) && (fileDate.Equal(to) || fileDate.Before(to.AddDate(0, 0, 1))) {
-			filteredFiles = append(filteredFiles, file)
-		}
-	}
-
-	return filteredFiles, nil
-}
-
-func convertCSVFilesToJSON(csvFiles []string) ([]Dataset, error) {
-	dataByLocation := make(map[string][]DataPoint)
-
-	for _, csvFile := range csvFiles {
-		err := processCSVFile(csvFile, dataByLocation)
-		if err != nil {
-			return nil, fmt.Errorf("failed to process %s: %v", csvFile, err)
-		}
-	}
-
-	// Convert to datasets
-	var datasets []Dataset
-	for locationName, dataPoints := range dataByLocation {
-		// Sort by timestamp
-		sort.Slice(dataPoints, func(i, j int) bool {
-			return dataPoints[i].X < dataPoints[j].X
-		})
-
-		datasets = append(datasets, Dataset{
-			Label: locationName,
-			Data:  dataPoints,
-		})
-	}
-
-	// Sort datasets by location name for consistent ordering
-	sort.Slice(datasets, func(i, j int) bool {
-		return datasets[i].Label < datasets[j].Label
-	})
-
-	return datasets, nil
-}
-
-func convertCSVToJSON(csvFile string) ([]Dataset, error) {
-	return convertCSVFilesToJSON([]string{csvFile})
 }
 
 // pickBucketMinutes chooses an aggregation interval so a wide range stays readable
@@ -246,114 +137,6 @@ func downsampleDatasets(datasets []Dataset, bucketMinutes int) []Dataset {
 		out = append(out, Dataset{Label: ds.Label, Data: points})
 	}
 	return out
-}
-
-func processCSVFile(csvFile string, dataByLocation map[string][]DataPoint) error {
-	file, err := os.Open(csvFile)
-	if err != nil {
-		return fmt.Errorf("failed to open CSV file: %v", err)
-	}
-	defer file.Close()
-
-	reader := csv.NewReader(file)
-	reader.LazyQuotes = true    // Handle malformed quotes more gracefully
-	reader.FieldsPerRecord = -1 // Variable number of fields per record
-
-	// Read header
-	headers, err := reader.Read()
-	if err != nil {
-		return fmt.Errorf("failed to read CSV headers: %v", err)
-	}
-
-	// Find column indices
-	var timestampIdx, timezoneIdx, locationNameIdx, userCountIdx, statusIdx int = -1, -1, -1, -1, -1
-	for i, header := range headers {
-		switch header {
-		case "timestamp":
-			timestampIdx = i
-		case "timezone":
-			timezoneIdx = i
-		case "location_name":
-			locationNameIdx = i
-		case "user_count":
-			userCountIdx = i
-		case "status":
-			statusIdx = i
-		}
-	}
-
-	if timestampIdx == -1 || timezoneIdx == -1 || locationNameIdx == -1 || userCountIdx == -1 || statusIdx == -1 {
-		return fmt.Errorf("missing required columns in CSV")
-	}
-
-	for {
-		record, err := reader.Read()
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			continue
-		}
-
-		maxIdx := max2(max2(max2(timestampIdx, timezoneIdx), max2(locationNameIdx, userCountIdx)), statusIdx)
-		if len(record) <= maxIdx {
-			continue
-		}
-
-		// Skip non-success records
-		if record[statusIdx] != "success" {
-			continue
-		}
-
-		timestamp := record[timestampIdx]
-
-		// Load Estonia/Tallinn timezone for display (gyms are in Tallinn)
-		tallinnTZ, err := time.LoadLocation("Europe/Tallinn")
-		if err != nil {
-			// Fallback to fixed offset if timezone loading fails
-			tallinnTZ = time.FixedZone("EET", 2*3600) // UTC+2 as fallback
-		}
-
-		// Same conversion the busyness/status path uses. This used to call
-		// time.Parse with an "MST" layout, which resolves a zone abbreviation
-		// only when it matches the machine's own zone and silently falls back to
-		// a ZERO offset otherwise — so the archive rendered correctly at home and
-		// would have jumped three hours the first time the server restarted
-		// abroad. busynessLocalTime resolves offsets from a table instead, so the
-		// output depends only on the file.
-		timezoneStr := ""
-		if timezoneIdx != -1 && len(record) > timezoneIdx {
-			timezoneStr = record[timezoneIdx]
-		}
-		tallinnTime, ok := busynessLocalTime(timestamp, timezoneStr, tallinnTZ)
-		if !ok {
-			continue
-		}
-
-		// Round to a nearest 2-minute interval
-		minute := tallinnTime.Minute()
-		roundedMinute := (minute / 2) * 2
-		tallinnTime = time.Date(tallinnTime.Year(), tallinnTime.Month(), tallinnTime.Day(),
-			tallinnTime.Hour(), roundedMinute, 0, 0, tallinnTZ)
-
-		// Format as ISO timestamp with timezone for proper JavaScript parsing
-		isoTimestamp := tallinnTime.Format("2006-01-02T15:04:05Z07:00")
-
-		// Parse user count
-		userCount, err := strconv.Atoi(record[userCountIdx])
-		if err != nil {
-			continue
-		}
-
-		locationName := record[locationNameIdx]
-
-		dataByLocation[locationName] = append(dataByLocation[locationName], DataPoint{
-			X: isoTimestamp,
-			Y: float64(userCount),
-		})
-	}
-
-	return nil
 }
 
 func max2(a, b int) int {
@@ -448,242 +231,6 @@ func busynessLocalTime(tsStr, tzStr string, tallinn *time.Location) (time.Time, 
 	return time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second(), 0, tallinn), true
 }
 
-func accumulateBusyness(csvFile string, acc map[string]*[7][24]busyCell, tallinn *time.Location, from, to *time.Time, span *[2]time.Time, months map[string]bool) {
-	file, err := os.Open(csvFile)
-	if err != nil {
-		return
-	}
-	defer file.Close()
-
-	reader := csv.NewReader(file)
-	reader.LazyQuotes = true
-	reader.FieldsPerRecord = -1
-
-	headers, err := reader.Read()
-	if err != nil {
-		return
-	}
-
-	tsIdx, tzIdx, locIdx, cntIdx, stIdx := -1, -1, -1, -1, -1
-	for i, header := range headers {
-		switch header {
-		case "timestamp":
-			tsIdx = i
-		case "timezone":
-			tzIdx = i
-		case "location_name":
-			locIdx = i
-		case "user_count":
-			cntIdx = i
-		case "status":
-			stIdx = i
-		}
-	}
-
-	if tsIdx == -1 || locIdx == -1 || cntIdx == -1 || stIdx == -1 {
-		return
-	}
-
-	for {
-		record, err := reader.Read()
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			continue
-		}
-
-		maxIdx := max2(max2(max2(tsIdx, tzIdx), max2(locIdx, cntIdx)), stIdx)
-		if len(record) <= maxIdx {
-			continue
-		}
-
-		if record[stIdx] != "success" {
-			continue
-		}
-
-		count, err := strconv.Atoi(record[cntIdx])
-		if err != nil {
-			continue
-		}
-
-		tzVal := ""
-		if tzIdx != -1 {
-			tzVal = record[tzIdx]
-		}
-
-		local, ok := busynessLocalTime(record[tsIdx], tzVal, tallinn)
-		if !ok {
-			continue
-		}
-
-		if span[0].IsZero() || local.Before(span[0]) {
-			span[0] = local
-		}
-		if span[1].IsZero() || local.After(span[1]) {
-			span[1] = local
-		}
-		months[local.Format("2006-01")] = true
-
-		if from != nil && local.Before(*from) {
-			continue
-		}
-		if to != nil && !local.Before(*to) {
-			continue
-		}
-
-		dayIdx := (int(local.Weekday()) + 6) % 7 // Mon=0 ... Sun=6
-		hour := local.Hour()
-
-		name := record[locIdx]
-		grid := acc[name]
-		if grid == nil {
-			grid = &[7][24]busyCell{}
-			acc[name] = grid
-		}
-		grid[dayIdx][hour].sum += float64(count)
-		grid[dayIdx][hour].count++
-	}
-}
-
-func busynessDataHandler(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Access-Control-Allow-Origin", "*")
-	w.Header().Set("Access-Control-Allow-Methods", "GET, OPTIONS")
-	w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
-	w.Header().Set("Content-Type", "application/json")
-
-	if r.Method == "OPTIONS" {
-		w.WriteHeader(http.StatusOK)
-		return
-	}
-	if r.Method != "GET" {
-		w.WriteHeader(http.StatusMethodNotAllowed)
-		return
-	}
-
-	tallinn, err := time.LoadLocation("Europe/Tallinn")
-	if err != nil {
-		tallinn = time.FixedZone("EET", 2*3600)
-	}
-
-	q := r.URL.Query()
-	monthStr := strings.TrimSpace(q.Get("month"))
-	fromStr := strings.TrimSpace(q.Get("from"))
-	toStr := strings.TrimSpace(q.Get("to"))
-
-	var fromPtr, toPtr *time.Time
-	if t, err := time.ParseInLocation("2006-01", monthStr, tallinn); err == nil {
-		start := t
-		end := t.AddDate(0, 1, 0) // exclusive upper bound: the whole selected month
-		fromPtr = &start
-		toPtr = &end
-	} else {
-		if t, err := time.ParseInLocation("2006-01-02", fromStr, tallinn); err == nil {
-			fromPtr = &t
-		}
-		if t, err := time.ParseInLocation("2006-01-02", toStr, tallinn); err == nil {
-			end := t.AddDate(0, 0, 1) // exclusive upper bound: include the whole 'to' day
-			toPtr = &end
-		}
-	}
-
-	files, err := filepath.Glob("gym-stats-*.csv")
-	if err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
-		json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
-		return
-	}
-	sort.Strings(files)
-
-	acc := make(map[string]*[7][24]busyCell)
-	months := make(map[string]bool)
-	var span [2]time.Time
-	for _, f := range files {
-		accumulateBusyness(f, acc, tallinn, fromPtr, toPtr, &span, months)
-	}
-
-	names := make([]string, 0, len(acc))
-	for n := range acc {
-		names = append(names, n)
-	}
-	sort.Strings(names)
-
-	globalMax := 0.0
-	readings := 0
-	locations := make([]BusynessLocation, 0, len(names))
-	for _, name := range names {
-		grid := acc[name]
-		avg := make([][]float64, 7)
-		samples := make([][]int, 7)
-		locMax := 0.0
-		for d := 0; d < 7; d++ {
-			avg[d] = make([]float64, 24)
-			samples[d] = make([]int, 24)
-			for h := 0; h < 24; h++ {
-				c := grid[d][h]
-				samples[d][h] = c.count
-				readings += c.count
-				if c.count > 0 {
-					v := math.Round((c.sum/float64(c.count))*10) / 10
-					avg[d][h] = v
-					if v > locMax {
-						locMax = v
-					}
-				} else {
-					avg[d][h] = -1
-				}
-			}
-		}
-		if locMax > globalMax {
-			globalMax = locMax
-		}
-		locations = append(locations, BusynessLocation{Name: name, Avg: avg, Samples: samples, Max: locMax})
-	}
-
-	hours := make([]int, 24)
-	for i := range hours {
-		hours[i] = i
-	}
-
-	fmtDate := func(t time.Time) string {
-		if t.IsZero() {
-			return ""
-		}
-		return t.Format("2006-01-02")
-	}
-	dataStart := fmtDate(span[0])
-	dataEnd := fmtDate(span[1])
-
-	monthList := make([]string, 0, len(months))
-	for m := range months {
-		monthList = append(monthList, m)
-	}
-	sort.Strings(monthList)
-
-	effFrom := dataStart
-	if fromPtr != nil {
-		effFrom = fromPtr.Format("2006-01-02")
-	}
-	effTo := dataEnd
-	if toPtr != nil {
-		effTo = toPtr.AddDate(0, 0, -1).Format("2006-01-02")
-	}
-
-	json.NewEncoder(w).Encode(BusynessResponse{
-		Days:        []string{"Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"},
-		Hours:       hours,
-		Locations:   locations,
-		GlobalMax:   globalMax,
-		GeneratedAt: time.Now().In(tallinn).Format("2006-01-02 15:04:05 MST"),
-		DataStart:   dataStart,
-		DataEnd:     dataEnd,
-		Months:      monthList,
-		From:        effFrom,
-		To:          effTo,
-		Readings:    readings,
-	})
-}
-
 type StatusLocation struct {
 	Name  string `json:"name"`
 	Count int    `json:"count"`
@@ -696,259 +243,72 @@ type StatusResponse struct {
 	Locations  []StatusLocation `json:"locations"`
 }
 
-// statusHandler reports the most recent reading and its age, reading only the
-// latest CSV file so it is cheap to poll for a "data freshness" indicator.
-func statusHandler(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Access-Control-Allow-Origin", "*")
-	w.Header().Set("Access-Control-Allow-Methods", "GET, OPTIONS")
-	w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
-	w.Header().Set("Content-Type", "application/json")
-	if r.Method == "OPTIONS" {
-		w.WriteHeader(http.StatusOK)
-		return
-	}
-	if r.Method != "GET" {
-		w.WriteHeader(http.StatusMethodNotAllowed)
-		return
-	}
+// ---- local server ----
 
-	tallinn, err := time.LoadLocation("Europe/Tallinn")
-	if err != nil {
-		tallinn = time.FixedZone("EET", 2*3600)
-	}
+// app holds the local server's state. Every handler reads the CSVs through the
+// same store and the same functions as the snapshot export (snapshot.go).
+type app struct {
+	store     *csvStore
+	snapshots string
+	now       func() time.Time
 
-	resp := StatusResponse{AgeSeconds: -1, Locations: []StatusLocation{}}
-
-	csvFile, err := findLatestCSV()
-	if err != nil {
-		json.NewEncoder(w).Encode(resp)
-		return
-	}
-	file, err := os.Open(csvFile)
-	if err != nil {
-		json.NewEncoder(w).Encode(resp)
-		return
-	}
-	defer file.Close()
-
-	reader := csv.NewReader(file)
-	reader.LazyQuotes = true
-	reader.FieldsPerRecord = -1
-	headers, err := reader.Read()
-	if err != nil {
-		json.NewEncoder(w).Encode(resp)
-		return
-	}
-	tsIdx, tzIdx, locIdx, cntIdx, stIdx := -1, -1, -1, -1, -1
-	for i, h := range headers {
-		switch h {
-		case "timestamp":
-			tsIdx = i
-		case "timezone":
-			tzIdx = i
-		case "location_name":
-			locIdx = i
-		case "user_count":
-			cntIdx = i
-		case "status":
-			stIdx = i
-		}
-	}
-	if tsIdx == -1 || locIdx == -1 || cntIdx == -1 || stIdx == -1 {
-		json.NewEncoder(w).Encode(resp)
-		return
-	}
-
-	type latest struct {
-		count int
-		at    time.Time
-	}
-	byLoc := map[string]latest{}
-	var maxInstant time.Time
-
-	for {
-		record, err := reader.Read()
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			continue
-		}
-		maxIdx := max2(max2(max2(tsIdx, tzIdx), max2(locIdx, cntIdx)), stIdx)
-		if len(record) <= maxIdx {
-			continue
-		}
-		if record[stIdx] != "success" {
-			continue
-		}
-		count, err := strconv.Atoi(record[cntIdx])
-		if err != nil {
-			continue
-		}
-		tzVal := ""
-		if tzIdx != -1 {
-			tzVal = record[tzIdx]
-		}
-		inst, ok := busynessLocalTime(record[tsIdx], tzVal, tallinn)
-		if !ok {
-			continue
-		}
-		name := record[locIdx]
-		if cur, exists := byLoc[name]; !exists || inst.After(cur.at) {
-			byLoc[name] = latest{count: count, at: inst}
-		}
-		if maxInstant.IsZero() || inst.After(maxInstant) {
-			maxInstant = inst
-		}
-	}
-
-	if maxInstant.IsZero() {
-		json.NewEncoder(w).Encode(resp)
-		return
-	}
-
-	names := make([]string, 0, len(byLoc))
-	for n := range byLoc {
-		names = append(names, n)
-	}
-	sort.Strings(names)
-	locs := make([]StatusLocation, 0, len(names))
-	for _, n := range names {
-		l := byLoc[n]
-		locs = append(locs, StatusLocation{Name: n, Count: l.count, At: l.at.Format("2006-01-02T15:04:05Z07:00")})
-	}
-
-	json.NewEncoder(w).Encode(StatusResponse{
-		Latest:     maxInstant.Format("2006-01-02T15:04:05Z07:00"),
-		AgeSeconds: int64(time.Since(maxInstant).Seconds()),
-		Locations:  locs,
-	})
+	rangeMu    sync.Mutex
+	rangeCache map[string][]Dataset
 }
 
-func generateDataHandler(w http.ResponseWriter, r *http.Request) {
-	// Enable CORS
-	w.Header().Set("Access-Control-Allow-Origin", "*")
-	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-	w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
-	w.Header().Set("Content-Type", "application/json")
-
-	if r.Method == "OPTIONS" {
-		w.WriteHeader(http.StatusOK)
-		return
-	}
-
-	if r.Method != "POST" {
-		w.WriteHeader(http.StatusMethodNotAllowed)
-		json.NewEncoder(w).Encode(GenerateResponse{
-			Success: false,
-			Error:   "Method not allowed",
-		})
-		return
-	}
-
-	// Find latest CSV file
-	csvFile, err := findLatestCSV()
-	if err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
-		json.NewEncoder(w).Encode(GenerateResponse{
-			Success: false,
-			Error:   err.Error(),
-		})
-		return
-	}
-
-	// Convert CSV to JSON
-	datasets, err := convertCSVToJSON(csvFile)
-	if err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
-		json.NewEncoder(w).Encode(GenerateResponse{
-			Success: false,
-			Error:   fmt.Sprintf("Failed to convert CSV: %v", err),
-		})
-		return
-	}
-
-	// Write to gym-data.json
-	jsonFile, err := os.Create("gym-data.json")
-	if err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
-		json.NewEncoder(w).Encode(GenerateResponse{
-			Success: false,
-			Error:   fmt.Sprintf("Failed to create JSON file: %v", err),
-		})
-		return
-	}
-	defer jsonFile.Close()
-
-	encoder := json.NewEncoder(jsonFile)
-	encoder.SetIndent("", "  ")
-	if err := encoder.Encode(datasets); err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
-		json.NewEncoder(w).Encode(GenerateResponse{
-			Success: false,
-			Error:   fmt.Sprintf("Failed to write JSON: %v", err),
-		})
-		return
-	}
-
-	// Success response
-	output := fmt.Sprintf("Successfully generated gym-data.json from %s\nFound %d locations with data", csvFile, len(datasets))
-
-	json.NewEncoder(w).Encode(GenerateResponse{
-		Success:  true,
-		Message:  "Data generated successfully",
-		Output:   output,
-		Datasets: datasets,
-	})
+func newApp(csvDir, snapshots string) *app {
+	return &app{store: newCSVStore(csvDir), snapshots: snapshots, now: time.Now, rangeCache: map[string][]Dataset{}}
 }
 
-func generateDataRangeHandler(w http.ResponseWriter, r *http.Request) {
-	// Enable CORS
-	w.Header().Set("Access-Control-Allow-Origin", "*")
-	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-	w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
+func writeJSON(w http.ResponseWriter, code int, v any) {
 	w.Header().Set("Content-Type", "application/json")
+	if code != http.StatusOK {
+		w.WriteHeader(code)
+	}
+	json.NewEncoder(w).Encode(v)
+}
 
-	if r.Method == "OPTIONS" {
-		w.WriteHeader(http.StatusOK)
+// maxRequestBody bounds the only request body the server accepts (a date range).
+const maxRequestBody = 1 << 10
+
+func (a *app) generateDataRangeHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, GenerateResponse{Success: false, Error: "Method not allowed"})
 		return
 	}
-
-	if r.Method != "POST" {
-		w.WriteHeader(http.StatusMethodNotAllowed)
-		json.NewEncoder(w).Encode(GenerateResponse{
-			Success: false,
-			Error:   "Method not allowed",
-		})
+	if mt, _, err := mime.ParseMediaType(r.Header.Get("Content-Type")); err != nil || mt != "application/json" {
+		writeJSON(w, http.StatusUnsupportedMediaType, GenerateResponse{Success: false, Error: "Content-Type must be application/json"})
 		return
 	}
-
-	// Parse request body
 	var dateRange DateRangeRequest
-	if err := json.NewDecoder(r.Body).Decode(&dateRange); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		json.NewEncoder(w).Encode(GenerateResponse{
-			Success: false,
-			Error:   "Invalid request body",
-		})
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxRequestBody)).Decode(&dateRange); err != nil {
+		var tooBig *http.MaxBytesError
+		if errors.As(err, &tooBig) {
+			writeJSON(w, http.StatusRequestEntityTooLarge, GenerateResponse{Success: false, Error: "Request body too large"})
+			return
+		}
+		writeJSON(w, http.StatusBadRequest, GenerateResponse{Success: false, Error: "Invalid request body"})
 		return
 	}
 
-	// Find CSV files in date range
-	csvFiles, err := findCSVFilesInRange(dateRange.From, dateRange.To)
+	ds, err := a.store.load()
 	if err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
-		json.NewEncoder(w).Encode(GenerateResponse{
-			Success: false,
-			Error:   err.Error(),
-		})
+		writeJSON(w, http.StatusInternalServerError, GenerateResponse{Success: false, Error: err.Error()})
 		return
 	}
-
+	if len(ds.files) == 0 {
+		writeJSON(w, http.StatusInternalServerError, GenerateResponse{Success: false, Error: "no CSV files found matching gym-stats-*.csv"})
+		return
+	}
+	csvFiles, err := ds.filesInRange(dateRange.From, dateRange.To)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, GenerateResponse{Success: false, Error: err.Error()})
+		return
+	}
 	if len(csvFiles) == 0 {
 		// An empty range is a normal outcome (e.g. stepping to a day before
 		// collection started), not an error — return an empty result.
-		json.NewEncoder(w).Encode(GenerateResponse{
+		writeJSON(w, http.StatusOK, GenerateResponse{
 			Success:  true,
 			Message:  fmt.Sprintf("No data for %s to %s", dateRange.From, dateRange.To),
 			Datasets: []Dataset{},
@@ -956,16 +316,11 @@ func generateDataRangeHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Compute newest modification time across the in-range files so the cache
-	// key auto-invalidates whenever any underlying file changes (e.g. today's
-	// still-growing file gets a new reading appended).
+	// The newest modification time across the in-range files is part of the
+	// cache key, so today's still-growing file invalidates its entries.
 	var maxMtime int64
 	for _, f := range csvFiles {
-		info, statErr := os.Stat(f)
-		if statErr != nil {
-			continue
-		}
-		if m := info.ModTime().Unix(); m > maxMtime {
+		if m := f.modTime.Unix(); m > maxMtime {
 			maxMtime = m
 		}
 	}
@@ -978,187 +333,267 @@ func generateDataRangeHandler(w http.ResponseWriter, r *http.Request) {
 		bucketMinutes = pickBucketMinutes(fromDate, toDate.AddDate(0, 0, 1))
 	}
 
-	rangeCacheMu.Lock()
-	defer rangeCacheMu.Unlock()
+	a.rangeMu.Lock()
+	defer a.rangeMu.Unlock()
 
-	// Cache HIT: serve the prebuilt datasets, skipping the CSV read, downsample
-	// and the gym-data.json write entirely.
-	if cached, ok := rangeCache[key]; ok {
-		output := fmt.Sprintf("Served %d files (%s to %s) from cache\nFound %d locations with data (bucket: %d min)",
-			len(csvFiles), dateRange.From, dateRange.To, len(cached), bucketMinutes)
-		json.NewEncoder(w).Encode(GenerateResponse{
-			Success:  true,
-			Message:  "Date range data generated successfully",
-			Output:   output,
+	if cached, ok := a.rangeCache[key]; ok {
+		writeJSON(w, http.StatusOK, GenerateResponse{
+			Success: true,
+			Message: "Date range data generated successfully",
+			Output: fmt.Sprintf("Served %d files (%s to %s) from cache\nFound %d locations with data (bucket: %d min)",
+				len(csvFiles), dateRange.From, dateRange.To, len(cached), bucketMinutes),
 			Datasets: cached,
 		})
 		return
 	}
 
-	// Cache MISS: build from CSV files.
-	datasets, err := convertCSVFilesToJSON(csvFiles)
+	datasets, err := ds.chartDatasets(csvFiles, dateRange.From, dateRange.To)
 	if err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
-		json.NewEncoder(w).Encode(GenerateResponse{
-			Success: false,
-			Error:   fmt.Sprintf("Failed to convert CSV files: %v", err),
-		})
+		writeJSON(w, http.StatusInternalServerError, GenerateResponse{Success: false, Error: fmt.Sprintf("Failed to convert CSV files: %v", err)})
 		return
 	}
-
-	// Downsample wide ranges so the chart stays readable and fast
-	if fromErr == nil && toErr == nil {
-		datasets = downsampleDatasets(datasets, bucketMinutes)
+	// Bound growth with a simple reset since keys accumulate across ranges and
+	// data mutations.
+	if len(a.rangeCache) > 64 {
+		a.rangeCache = map[string][]Dataset{}
 	}
+	a.rangeCache[key] = datasets
 
-	// Write to gym-data.json
-	jsonFile, err := os.Create("gym-data.json")
-	if err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
-		json.NewEncoder(w).Encode(GenerateResponse{
-			Success: false,
-			Error:   fmt.Sprintf("Failed to create JSON file: %v", err),
-		})
-		return
-	}
-	defer jsonFile.Close()
-
-	encoder := json.NewEncoder(jsonFile)
-	encoder.SetIndent("", "  ")
-	if err := encoder.Encode(datasets); err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
-		json.NewEncoder(w).Encode(GenerateResponse{
-			Success: false,
-			Error:   fmt.Sprintf("Failed to write JSON: %v", err),
-		})
-		return
-	}
-
-	// Store in the cache under the mtime-keyed entry. Bound growth with a simple
-	// reset since keys accumulate across ranges and data mutations.
-	if len(rangeCache) > 64 {
-		rangeCache = map[string][]Dataset{}
-	}
-	rangeCache[key] = datasets
-
-	// Success response
-	output := fmt.Sprintf("Successfully generated gym-data.json from %d files (%s to %s)\nFound %d locations with data (bucket: %d min)",
-		len(csvFiles), dateRange.From, dateRange.To, len(datasets), bucketMinutes)
-
-	json.NewEncoder(w).Encode(GenerateResponse{
-		Success:  true,
-		Message:  "Date range data generated successfully",
-		Output:   output,
+	writeJSON(w, http.StatusOK, GenerateResponse{
+		Success: true,
+		Message: "Date range data generated successfully",
+		Output: fmt.Sprintf("Built from %d files (%s to %s)\nFound %d locations with data (bucket: %d min)",
+			len(csvFiles), dateRange.From, dateRange.To, len(datasets), bucketMinutes),
 		Datasets: datasets,
 	})
 }
 
-func downloadCSVsHandler(w http.ResponseWriter, r *http.Request) {
-	// Enable CORS
-	w.Header().Set("Access-Control-Allow-Origin", "*")
-	w.Header().Set("Access-Control-Allow-Methods", "GET, OPTIONS")
-	w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
-
-	if r.Method == "OPTIONS" {
-		w.WriteHeader(http.StatusOK)
-		return
-	}
-
-	if r.Method != "GET" {
+func (a *app) busynessDataHandler(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	if r.Method != http.MethodGet {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
+	ds, err := a.store.load()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	q := r.URL.Query()
+	from, to := busynessQuery(strings.TrimSpace(q.Get("month")), strings.TrimSpace(q.Get("from")), strings.TrimSpace(q.Get("to")))
+	writeJSON(w, http.StatusOK, ds.busyness(from, to, a.now()))
+}
 
-	// Find all CSV files
-	files, err := filepath.Glob("gym-stats-*.csv")
+// statusHandler reports the most recent reading and its age, from the newest
+// CSV file by the date in its name, for the "data freshness" indicator.
+func (a *app) statusHandler(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	if r.Method != http.MethodGet {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	resp := StatusResponse{AgeSeconds: -1, Locations: []StatusLocation{}}
+	if ds, err := a.store.load(); err == nil {
+		if latest, locs, ok := ds.latestReadings(); ok {
+			resp = StatusResponse{
+				Latest:     latest.Format(isoLayout),
+				AgeSeconds: int64(a.now().Sub(latest).Seconds()),
+				Locations:  locs,
+			}
+		}
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (a *app) downloadCSVsHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	entries, err := listCSV(a.store.dir)
 	if err != nil {
 		w.WriteHeader(http.StatusInternalServerError)
 		w.Write([]byte("Error finding CSV files"))
 		return
 	}
-
-	if len(files) == 0 {
+	if len(entries) == 0 {
 		w.WriteHeader(http.StatusNotFound)
 		w.Write([]byte("No CSV files found"))
 		return
 	}
 
-	// Generate filename with current date and time in format "1-sep-2025_00-00-00.zip"
+	// File name like "gym-stats-1-sep-2025_00-00-00.zip"
 	now := time.Now()
-	monthName := strings.ToLower(now.Month().String()[:3])
 	filename := fmt.Sprintf("gym-stats-%d-%s-%d_%02d-%02d-%02d.zip",
-		now.Day(),
-		monthName,
-		now.Year(),
-		now.Hour(),
-		now.Minute(),
-		now.Second())
-
-	// Set headers for ZIP download
+		now.Day(), strings.ToLower(now.Month().String()[:3]), now.Year(), now.Hour(), now.Minute(), now.Second())
 	w.Header().Set("Content-Type", "application/zip")
 	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=\"%s\"", filename))
 
-	// Create ZIP writer
 	zipWriter := zip.NewWriter(w)
 	defer zipWriter.Close()
-
-	// Add each CSV file to the ZIP
-	for _, filePath := range files {
-		err := addFileToZip(zipWriter, filePath)
-		if err != nil {
-			log.Printf("Error adding file %s to zip: %v", filePath, err)
-			continue
+	for _, e := range entries {
+		if err := a.addFileToZip(zipWriter, e); err != nil {
+			log.Printf("Error adding file %s to zip: %v", e.name, err)
 		}
 	}
 }
 
-func addFileToZip(zipWriter *zip.Writer, filePath string) error {
-	file, err := os.Open(filePath)
+func (a *app) addFileToZip(zipWriter *zip.Writer, e csvEntry) error {
+	file, err := openCSV(a.store.dir, e)
 	if err != nil {
 		return err
 	}
 	defer file.Close()
-
-	// Get file info for the header
 	info, err := file.Stat()
 	if err != nil {
 		return err
 	}
-
-	// Create ZIP file header
 	header, err := zip.FileInfoHeader(info)
 	if err != nil {
 		return err
 	}
-	header.Name = filepath.Base(filePath)
+	header.Name = e.name
 	header.Method = zip.Deflate
-
-	// Create the file in the ZIP
 	writer, err := zipWriter.CreateHeader(header)
 	if err != nil {
 		return err
 	}
-
-	// Copy file content to ZIP
-	_, err = io.Copy(writer, file)
+	_, err = io.Copy(writer, io.LimitReader(file, maxCSVFileBytes))
 	return err
 }
 
-// publicFiles is the allowlist of static assets the server will serve. The working
-// directory also holds gym-config.env (API token), the collected CSVs and the
-// server binary, so serving the directory wholesale would expose the token and a
-// full file listing to anyone who can reach the port. Anything not listed here
-// 404s; the CSVs remain available as a bundle via /download-csvs.
+// ---- /data: snapshots (K1) and the mode file (K3) ----
+
+var snapshotDayRE = regexp.MustCompile(`^(chart|busyness)/day/([0-9]{4}-[0-9]{2}-[0-9]{2})\.json$`)
+
+func (a *app) dataHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	rel := strings.TrimPrefix(r.URL.Path, "/data/")
+	if rel == "mode.json" {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-cache")
+		w.Write([]byte("{\"public\":false}\n"))
+		return
+	}
+	if !snapshotPathRE.MatchString(rel) {
+		http.NotFound(w, r)
+		return
+	}
+	f, err := openSnapshot(a.snapshots, rel)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+
+	cache := "max-age=60"
+	if rel == "status.json" {
+		cache = "no-cache"
+	} else if m := snapshotDayRE.FindStringSubmatch(rel); m != nil {
+		yesterday := a.now().In(tallinnLoc).AddDate(0, 0, -1).Format("2006-01-02")
+		if m[2] < yesterday {
+			cache = "max-age=86400" // a finished day no longer changes
+		}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", cache)
+	http.ServeContent(w, r, "", info.ModTime(), f)
+}
+
+// openSnapshot opens root/rel (rel already matched snapshotPathRE) without
+// following a symlink at any level below root.
+func openSnapshot(root, rel string) (*os.File, error) {
+	parts := strings.Split(rel, "/")
+	dir := root
+	for _, p := range parts[:len(parts)-1] {
+		dir = filepath.Join(dir, p)
+		info, err := os.Lstat(dir)
+		if err != nil {
+			return nil, err
+		}
+		if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+			return nil, fmt.Errorf("%s: not a directory", rel)
+		}
+	}
+	f, err := os.OpenFile(filepath.Join(dir, parts[len(parts)-1]), os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	if info, err := f.Stat(); err != nil || !info.Mode().IsRegular() {
+		f.Close()
+		return nil, fmt.Errorf("%s: not a regular file", rel)
+	}
+	return f, nil
+}
+
+// refreshSnapshots re-exports the snapshots when the CSVs or the Tallinn date
+// changed since the last successful export. A failure is logged and the
+// previous snapshots stay in place.
+func (a *app) refreshSnapshots(last **dataset, lastDay *string) {
+	ds, err := a.store.load()
+	if err != nil {
+		log.Printf("snapshots: %v", err)
+		return
+	}
+	now := a.now()
+	day := now.In(tallinnLoc).Format("2006-01-02")
+	if ds == *last && day == *lastDay {
+		return
+	}
+	if err := writeSnapshots(ds, a.snapshots, now); err != nil {
+		log.Printf("snapshots: %v", err)
+		return
+	}
+	*last, *lastDay = ds, day
+}
+
+const snapshotInterval = 2 * time.Minute
+
+func (a *app) snapshotLoop() {
+	var last *dataset
+	var lastDay string
+	a.refreshSnapshots(&last, &lastDay)
+	t := time.NewTicker(snapshotInterval)
+	defer t.Stop()
+	for range t.C {
+		a.refreshSnapshots(&last, &lastDay)
+	}
+}
+
+// ---- static files ----
+
+// publicFiles is the allowlist of static assets the server will serve (K4).
+// The working directory also holds gym-config.env (API token), the collected
+// CSVs and the server binary, so serving the directory wholesale would expose
+// the token and a full file listing. Anything not listed here 404s.
 var publicFiles = map[string]string{
-	"/dashboard.html": "dashboard.html",
-	"/busyness.html":  "busyness.html",
-	"/manifest.json":  "manifest.json",
-	"/icon.svg":       "icon.svg",
-	"/icon-192.png":   "icon-192.png",
-	"/icon-512.png":   "icon-512.png",
+	"/dashboard.html":          "dashboard.html",
+	"/busyness.html":           "busyness.html",
+	"/manifest.json":           "manifest.json",
+	"/icon.svg":                "icon.svg",
+	"/icon-192.png":            "icon-192.png",
+	"/icon-512.png":            "icon-512.png",
+	"/theme.js":                "theme.js",
+	"/dashboard.js":            "dashboard.js",
+	"/busyness.js":             "busyness.js",
+	"/vendor/chart.umd.min.js": "vendor/chart.umd.min.js",
+	"/vendor/chartjs-adapter-date-fns.bundle.min.js": "vendor/chartjs-adapter-date-fns.bundle.min.js",
+	"/vendor/chartjs-plugin-annotation.min.js":       "vendor/chartjs-plugin-annotation.min.js",
 }
 
 func staticHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
 	if r.URL.Path == "/" {
 		http.Redirect(w, r, "/dashboard.html", http.StatusFound)
 		return
@@ -1171,45 +606,152 @@ func staticHandler(w http.ResponseWriter, r *http.Request) {
 	http.ServeFile(w, r, name)
 }
 
-func corsHandler(next http.Handler) http.Handler {
+// ---- request hardening ----
+
+// contentSecurityPolicy is K6 plus frame-ancestors, which only works as a header.
+const contentSecurityPolicy = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; " +
+	"img-src 'self' data:; connect-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'none'; " +
+	"frame-ancestors 'none'"
+
+func securityHeaders(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
-
-		if r.Method == "OPTIONS" {
-			w.WriteHeader(http.StatusOK)
-			return
-		}
-
+		h := w.Header()
+		h.Set("Content-Security-Policy", contentSecurityPolicy)
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("Referrer-Policy", "no-referrer")
+		h.Set("Cross-Origin-Opener-Policy", "same-origin")
+		h.Set("Cross-Origin-Resource-Policy", "same-origin")
 		next.ServeHTTP(w, r)
 	})
 }
 
+// allowedHost accepts only the names a browser on this machine uses for the
+// panel, so a DNS-rebinding page (Host: attacker.example) gets nothing.
+func allowedHost(host string) bool {
+	name := host
+	if h, port, err := net.SplitHostPort(host); err == nil {
+		if _, err := strconv.ParseUint(port, 10, 16); err != nil {
+			return false
+		}
+		name = h
+	}
+	return name == "localhost" || name == "127.0.0.1"
+}
+
+func hostCheck(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !allowedHost(r.Host) {
+			http.Error(w, "forbidden host", http.StatusForbidden)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// isDynamic reports the paths that read the CSVs or the snapshots.
+func isDynamic(path string) bool {
+	switch path {
+	case "/generate-data-range", "/busyness-data", "/status", "/download-csvs":
+		return true
+	}
+	return strings.HasPrefix(path, "/data/")
+}
+
+// fetchSiteCheck refuses data requests that a browser marks as coming from any
+// other site or origin (including other local services on another port, which
+// are "same-site"). Address-bar navigation ("none") and the panel's own pages
+// ("same-origin") pass; non-browser clients send no header.
+func fetchSiteCheck(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if isDynamic(r.URL.Path) {
+			switch r.Header.Get("Sec-Fetch-Site") {
+			case "", "same-origin", "none":
+			default:
+				http.Error(w, "cross-origin request refused", http.StatusForbidden)
+				return
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (a *app) routes() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", staticHandler)
+	mux.HandleFunc("/generate-data-range", a.generateDataRangeHandler)
+	mux.HandleFunc("/download-csvs", a.downloadCSVsHandler)
+	mux.HandleFunc("/busyness-data", a.busynessDataHandler)
+	mux.HandleFunc("/status", a.statusHandler)
+	mux.HandleFunc("/data/", a.dataHandler)
+	return securityHeaders(hostCheck(http.NewCrossOriginProtection().Handler(fetchSiteCheck(mux))))
+}
+
+// checkLoopbackAddr refuses any listen address that is not on this machine.
+func checkLoopbackAddr(addr string) error {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return fmt.Errorf("invalid -addr %q: %v", addr, err)
+	}
+	if _, err := strconv.ParseUint(port, 10, 16); err != nil {
+		return fmt.Errorf("invalid -addr %q: bad port", addr)
+	}
+	if host == "localhost" {
+		return nil
+	}
+	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+		return nil
+	}
+	return fmt.Errorf("-addr %q is not a loopback address; the server only listens on this machine (e.g. 127.0.0.1:8822)", addr)
+}
+
+func newHTTPServer(addr string, h http.Handler) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		Handler:           h,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      120 * time.Second, // the zip of every CSV is the slowest response
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    16 << 10,
+	}
+}
+
 func main() {
-	port := "8822"
-	if len(os.Args) > 1 {
-		port = os.Args[1]
+	addr := flag.String("addr", "127.0.0.1:8822", "listen address; loopback only")
+	csvDir := flag.String("csv-dir", ".", "flat directory with gym-stats-YYYYMMDD.csv files")
+	snapshots := flag.String("snapshots", "./snapshots", "directory the server keeps its snapshots in and serves as /data/")
+	export := flag.String("export", "", "write all snapshots into this directory and exit (requires -csv-dir)")
+	flag.Parse()
+	if flag.NArg() > 0 {
+		fmt.Fprintf(os.Stderr, "unexpected argument %q: set the listen address with -addr, e.g. -addr 127.0.0.1:8822\n", flag.Arg(0))
+		os.Exit(2)
 	}
 
-	// Static assets (allowlist only — see staticHandler)
-	http.Handle("/", corsHandler(http.HandlerFunc(staticHandler)))
+	if *export != "" {
+		csvSet := false
+		flag.Visit(func(f *flag.Flag) { csvSet = csvSet || f.Name == "csv-dir" })
+		if !csvSet {
+			fmt.Fprintln(os.Stderr, "-export requires -csv-dir")
+			os.Exit(2)
+		}
+		if err := exportSnapshots(*csvDir, *export, time.Now()); err != nil {
+			fmt.Fprintln(os.Stderr, "export failed:", err)
+			os.Exit(1)
+		}
+		return
+	}
 
-	// Data generation endpoints
-	http.HandleFunc("/generate-data", generateDataHandler)
-	http.HandleFunc("/generate-data-range", generateDataRangeHandler)
-	http.HandleFunc("/download-csvs", downloadCSVsHandler)
-	http.HandleFunc("/busyness-data", busynessDataHandler)
-	http.HandleFunc("/status", statusHandler)
+	if err := checkLoopbackAddr(*addr); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(2)
+	}
+	a := newApp(*csvDir, *snapshots)
+	go a.snapshotLoop()
 
-	fmt.Printf("Server running at http://localhost:%s/\n", port)
-	fmt.Printf("Dashboard: http://localhost:%s/dashboard.html\n", port)
-	fmt.Printf("Busyness: http://localhost:%s/busyness.html\n", port)
-	fmt.Printf("Generate data: POST to http://localhost:%s/generate-data\n", port)
-	fmt.Printf("Generate data range: POST to http://localhost:%s/generate-data-range\n", port)
-	fmt.Printf("Download CSVs: GET http://localhost:%s/download-csvs\n", port)
-
-	if err := http.ListenAndServe(":"+port, nil); err != nil {
-		log.Fatal("Server failed to start:", err)
+	fmt.Printf("Server running at http://%s/\n", *addr)
+	fmt.Printf("Dashboard: http://%s/dashboard.html\n", *addr)
+	fmt.Printf("Busyness: http://%s/busyness.html\n", *addr)
+	if err := newHTTPServer(*addr, a.routes()).ListenAndServe(); err != nil {
+		log.Fatal("Server failed to start: ", err)
 	}
 }
