@@ -149,6 +149,53 @@ check "  in the new layout" [ "$(remote_files "$T/data3.git")" = "2025/gym-stats
 H="$T/a"; RTD="$H/Library/Application Support/ronimis"; BKD="$RTD/.backup-data"
 point "$T/data.git"
 
+echo "  -- secrets the way the collector reads gym-config.env (source), and odd bytes"
+cp "$RTD/gym-config.env" "$T/config.saved"
+head_before=$(remote_head "$T/data.git")
+# config line | text that must be caught in an added line
+odd_cases=(
+  'API_TOKEN="zzzSECRET9876" # primary|zzzSECRET9876'
+  'API_TOKEN="esc\$aped12345"|esc$aped12345'
+  "API_TOKEN='single-quoted-1234' # note|single-quoted-1234"
+  'API_TOKEN=unquoted\ blank-1234|unquoted blank-1234'
+  'API_TOKEN=pässwörd12345|p%C3%A4ssw%C3%B6rd12345'
+  'API_TOKEN=pässwörd12345|p%c3%a4ssw%c3%b6rd12345'
+)
+for c in "${odd_cases[@]}"; do
+  printf '%s\n' "${c%%|*}" > "$RTD/gym-config.env"
+  needle=${c#*|}
+  cp "$T/clean.csv" "$RTD/gym-stats-20260101.csv"
+  printf '2026-01-01 11:00:00,+0200,3,T1,error,401,"%s"\n' "$needle" >> "$RTD/gym-stats-20260101.csv"
+  run_backup
+  check "config $(printf '%s' "${c%%|*}" | cut -c1-24)…: stops" [ "$RC" -ne 0 ]
+  check "  and names the reason" logged "secret check"
+  check "  and does not print it" no grep -q -F -e "$needle" "$T/out"
+  check "  and pushes nothing" [ "$(remote_head "$T/data.git")" = "$head_before" ]
+done
+cp "$T/config.saved" "$RTD/gym-config.env"
+for tail in "zz-$FAKE_SESSION" "zz"; do
+  cp "$T/clean.csv" "$RTD/gym-stats-20260101.csv"
+  printf '2026-01-01 11:00:00,+0200,3,T1,7,success,"aa\000%s"\n' "$tail" >> "$RTD/gym-stats-20260101.csv"
+  run_backup
+  check "a NUL byte in an added line ($tail): stops" [ "$RC" -ne 0 ]
+  check "  and names the reason" logged "NUL or control byte"
+  check "  and prints no secret value" no leaks
+  check "  and pushes nothing" [ "$(remote_head "$T/data.git")" = "$head_before" ]
+done
+cp "$T/clean.csv" "$RTD/gym-stats-20260101.csv"
+# 'short' was pushed earlier; keep the file as it is on the remote.
+git -C "$T/data.git" show refs/heads/main:2026/gym-stats-20260101.csv > "$RTD/gym-stats-20260101.csv"
+
+echo "  -- tree check before every push, also for commits made elsewhere"
+ln -s /etc/hosts "$BKD/2026/gym-stats-20260130.csv"
+git -C "$BKD" add 2026/gym-stats-20260130.csv
+git -C "$BKD" commit -q -m "made by hand"
+run_backup
+check "a symlink committed by hand is not pushed" [ "$RC" -ne 0 ]
+check "  with a log line" logged "not a regular file"
+check "  and the remote is unchanged" [ "$(remote_head "$T/data.git")" = "$head_before" ]
+git -C "$BKD" reset -q --hard HEAD~1
+
 echo "  -- token file"
 csv_lines 20260102 > "$RTD/gym-stats-20260102.csv"
 rm "$H/.config/ronimis/github-dispatch.header"

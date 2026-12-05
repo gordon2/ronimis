@@ -111,12 +111,70 @@ check_tree() {
   [ "$count" -gt 0 ] || die "no data files in the tree"
 }
 
+# shell_word <text>: the value the shell gives an assignment's right-hand side
+# (the collector reads gym-config.env with `source`): quotes removed,
+# backslash escapes applied, cut at the first unquoted blank (a comment or
+# anything after it). Variable expansion is not emulated. Result in WORD.
+shell_word() {
+  local s=$1 q="" c n i=0
+  WORD=""
+  while [ "$i" -lt "${#s}" ]; do
+    c=${s:i:1}
+    if [ -z "$q" ]; then
+      case $c in
+        [[:space:]]) break ;;
+        \' | \") q=$c ;;
+        \\) i=$((i + 1)); WORD+=${s:i:1} ;;
+        *) WORD+=$c ;;
+      esac
+    elif [ "$q" = "'" ]; then
+      if [ "$c" = "'" ]; then q=""; else WORD+=$c; fi
+    else
+      case $c in
+        \") q="" ;;
+        \\) n=${s:i+1:1}
+            case $n in
+              \" | \\ | \$ | \`) i=$((i + 1)); WORD+=$n ;;
+              *) WORD+=$c ;;
+            esac ;;
+        *) WORD+=$c ;;
+      esac
+    fi
+    i=$((i + 1))
+  done
+}
+
+# emit_forms <value>: the value with its JSON- and URL-escaped forms, one per
+# line, if it is at least 8 characters long.
+emit_forms() {
+  local val=$1 v i c d h u="" l="" LC_ALL=C
+  [ ${#val} -ge 8 ] || return 0
+  printf '%s\n' "$val"
+  v=${val//\\/\\\\}
+  v=${v//\"/\\\"}
+  printf '%s\n' "$v"
+  printf '%s\n' "${v//\//\\/}"
+  for ((i = 0; i < ${#val}; i++)); do
+    c=${val:i:1}
+    case $c in
+      [A-Za-z0-9._~-]) u+=$c l+=$c ;;
+      *) printf -v d '%d' "'$c"
+         d=$(((d + 256) % 256)) # bash 3.2 gives bytes over 0x7f as negative numbers
+         printf -v h '%%%02X' "$d"; u+=$h
+         printf -v h '%%%02x' "$d"; l+=$h ;;
+    esac
+  done
+  printf '%s\n%s\n' "$u" "$l"
+}
+
 # The secret values of gym-config.env, one per line, with their JSON- and
-# URL-escaped forms. Parsed as KEY=value lines, never sourced. Only bash
-# builtins touch the values: they never appear in a process's arguments or
-# environment, and they leave this function only through a pipe.
+# URL-escaped forms. Parsed as KEY=value lines, never sourced; each value is
+# taken both literally (trimmed, outer quotes removed) and as the shell reads
+# it, so a comment or escape cannot hide it. Only bash builtins touch the
+# values: they never appear in a process's arguments or environment, and they
+# leave this function only through a pipe.
 secret_values() {
-  local line key val v i c h u l LC_ALL=C
+  local line key val LC_ALL=C
   [ -f "$CONFIG" ] || return 0
   while IFS= read -r line || [ -n "$line" ]; do
     line=${line%$'\r'}
@@ -127,27 +185,14 @@ secret_values() {
     key=${key//[[:space:]]/}
     case $SECRET_KEYS in *" $key "*) ;; *) continue ;; esac
     val=${line#*=}
+    shell_word "$val"
+    emit_forms "$WORD"
     val=${val#"${val%%[![:space:]]*}"}
     val=${val%"${val##*[![:space:]]}"}
     if [ ${#val} -ge 2 ]; then
       case $val in \"*\" | \'*\') val=${val:1:${#val}-2} ;; esac
     fi
-    [ ${#val} -ge 8 ] || continue
-    printf '%s\n' "$val"
-    v=${val//\\/\\\\}
-    v=${v//\"/\\\"}
-    printf '%s\n' "$v"
-    printf '%s\n' "${v//\//\\/}"
-    u="" l=""
-    for ((i = 0; i < ${#val}; i++)); do
-      c=${val:i:1}
-      case $c in
-        [A-Za-z0-9._~-]) u+=$c l+=$c ;;
-        *) printf -v h '%%%02X' "'$c"; u+=$h
-           printf -v h '%%%02x' "'$c"; l+=$h ;;
-      esac
-    done
-    printf '%s\n%s\n' "$u" "$l"
+    [ "$val" = "$WORD" ] || emit_forms "$val"
   done < "$CONFIG"
 }
 
@@ -159,8 +204,15 @@ check_secrets() {
   nvals=$(secret_values | wc -l | tr -d ' ')
   g diff --no-renames --name-only -z "$@" > "$tmpd/files"
   while IFS= read -r -d '' f; do
-    g diff --no-renames --text -U0 "$@" -- "$f" |
+    # awk would cut a line at a NUL byte and hide the rest of it: NUL becomes
+    # \001 first, and either byte in an added line stops the run (a CSV of
+    # counts never holds one).
+    g diff --no-renames --text -U0 "$@" -- "$f" | LC_ALL=C tr '\000' '\001' |
       awk '/^@@/ { h = 1; next } h && /^\+/ { print substr($0, 2) }' > "$tmpd/added"
+    if LC_ALL=C grep -q "$(printf '\001')" "$tmpd/added"; then
+      log "secret check: NUL or control byte in $(safe "$f")"
+      hits=$((hits + 1))
+    fi
     if [ "$nvals" -gt 0 ] && grep -q -F -f <(secret_values) "$tmpd/added"; then
       log "secret check: a value from gym-config.env in $(safe "$f")"
       hits=$((hits + 1))
@@ -316,7 +368,9 @@ if [ "$ahead" -eq 0 ]; then
   exit 0
 fi
 # Everything that is about to become public, including commits made before
-# this check existed.
+# these checks existed or outside this script.
+g ls-tree -r -l -z --full-tree HEAD > "$tmpd/tree"
+check_tree "$tmpd/tree" 0
 check_secrets "refs/remotes/origin/$BRANCH" HEAD
 g push --quiet origin "HEAD:refs/heads/$BRANCH" || die "push failed; retried next run"
 log "pushed $ahead commit(s)$([ "$newcommit" = 1 ] || echo ' (retry)')"
