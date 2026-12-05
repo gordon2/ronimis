@@ -191,6 +191,10 @@ odd_cases=(
   "API_TOKEN=Zq7Sec${BS}"$'\n'"ret0042|Zq7Secret0042"
   "API_TOKEN=\"Zq7Sec${BS}"$'\n'"ret0042\"|Zq7Secret0042"
   'declare API_TOKEN=Zq7Secret0042'$'\n''exit 3|Zq7Secret0042'
+  # a CRLF file: source gives the value with a CR, a server takes it without
+  'declare API_TOKEN=Zq7Secret0042'$'\r''|Zq7Secret0042'
+  'a=b API_TOKEN=Zq7Secret0042'$'\r''|Zq7Secret0042'
+  'readonly API_TOKEN="Zq7Secret0042 "|Zq7Secret0042'
   # source fails on a syntax error before the value: the line reading finds it
   $'(\nAPI_TOKEN=Zq7Secret0042|Zq7Secret0042'
 )

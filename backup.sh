@@ -253,16 +253,23 @@ emit_forms() {
 # errors discarded, the five keys unset first. After the source only bash
 # builtins run in that shell (the EXIT trap, so an `exit` in the file still
 # reports), so nothing the file exports reaches another process; the forms
-# leave only through fd 3, the pipe.
+# leave only through fd 3, the pipe. A value with CR or blanks at its ends (a
+# CRLF file) is also given trimmed: that is what a server takes as the
+# credential.
 SOURCE_CHILD='
 exec 3>&1
 set +eu +o pipefail
 unset API_TOKEN API_KEY PHPSESSID XSRF_TOKEN LARAVEL_SESSION
 report() {
+  local k v t
   set +eu
   unset IFS
   for k in API_TOKEN API_KEY PHPSESSID XSRF_TOKEN LARAVEL_SESSION; do
-    emit_forms "${!k-}" >&3
+    v=${!k-}
+    emit_forms "$v" >&3
+    t=${v#"${v%%[![:space:]]*}"}
+    t=${t%"${t##*[![:space:]]}"}
+    [ "$t" = "$v" ] || emit_forms "$t" >&3
   done
 }
 trap report EXIT

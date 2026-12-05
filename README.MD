@@ -112,15 +112,20 @@ It is refreshed about once an hour.
 
 ```
 Mac: collector → CSVs → local dashboard (127.0.0.1 only)
- └ backup.sh, hourly, only with new data
-     ├ git push (deploy key) ───────→ gordon2/ronimis-data (raw CSVs, YYYY/...)
-     └ workflow_dispatch (token) ───→ gordon2/ronimis: .github/workflows/pages.yml
+ └ backup.sh, hourly
+     ├ git fetch; git push only with something new (deploy key)
+     │                          ────→ gordon2/ronimis-data (raw CSVs, YYYY/...)
+     └ after a push: workflow_dispatch (token)
+                                ────→ gordon2/ronimis: .github/workflows/pages.yml
                                        tests → server binary → fetch + check data
                                        → JSON snapshots → check site → GitHub Pages
 ```
 
-- Nothing on the internet connects to the Mac: it makes at most two outgoing
-  calls an hour, and only when there is new data.
+- Nothing on the internet connects to the Mac. It only calls out: once an hour
+  a `git fetch` from the data repository (SSH, deploy key); when there is
+  something to push (new data, or a push that failed last time), also the push
+  and one request that starts the site build. The very
+  first run clones the data repository instead.
 - This repository holds no key or token that can write to it. The build reads
   the data repository anonymously.
 - The data repository is untrusted input. `scripts/fetch-data.sh` never checks
