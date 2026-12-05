@@ -432,6 +432,10 @@ func (a *app) downloadCSVsHandler(w http.ResponseWriter, r *http.Request) {
 	zipWriter := zip.NewWriter(w)
 	defer zipWriter.Close()
 	for _, e := range entries {
+		if r.Context().Err() != nil {
+			log.Printf("CSV download cancelled by the client")
+			return // the browser went away: stop reading files
+		}
 		if err := a.addFileToZip(zipWriter, e); err != nil {
 			log.Printf("Error adding file %s to zip: %v", e.name, err)
 		}
