@@ -442,6 +442,7 @@ function writeURL(mode) {
 // inside what the snapshots actually cover. Anything else falls back to the default.
 function validPeriod(p) {
   if (!p) return null;
+  if (p.mode === 'day' && addDays(p.day, 0) !== p.day) return null; // e.g. 2026-02-30 is not a date
   if (p.mode === 'all') return p;
   if (p.mode === 'year') return (!isPublic || meta.years.includes(p.year)) ? p : null;
   if (p.mode === 'month') return (!isPublic || meta.months.includes(p.month)) ? p : null;
