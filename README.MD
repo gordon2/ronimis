@@ -124,8 +124,8 @@ Mac: collector → CSVs → local dashboard (127.0.0.1 only)
 - Nothing on the internet connects to the Mac. It only calls out: once an hour
   a `git fetch` from the data repository (SSH, deploy key); when there is
   something to push (new data, or a push that failed last time), also the push
-  and one request that starts the site build. The very
-  first run clones the data repository instead.
+  and one request that starts the site build. The very first run clones the
+  data repository before that fetch.
 - This repository holds no key or token that can write to it. The build reads
   the data repository anonymously.
 - The data repository is untrusted input. `scripts/fetch-data.sh` never checks
