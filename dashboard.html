@@ -1,19 +1,21 @@
 <!doctype html>
 <html>
 <head>
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'none'" />
+  <meta name="referrer" content="no-referrer" />
   <meta charset="utf-8" />
   <title>Gym Occupancy Over Time</title>
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <script>try { var t = localStorage.gymTheme; if (t) document.documentElement.setAttribute('data-theme', t); } catch (e) {}</script>
-  <link rel="manifest" href="/manifest.json" />
+  <script src="theme.js"></script>
+  <link rel="manifest" href="manifest.json" />
   <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)" />
   <meta name="theme-color" content="#0f0f10" media="(prefers-color-scheme: dark)" />
   <meta name="mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <meta name="apple-mobile-web-app-title" content="Gym" />
-  <link rel="icon" href="/icon.svg" type="image/svg+xml" />
-  <link rel="apple-touch-icon" href="/icon-192.png" />
+  <link rel="icon" href="icon.svg" type="image/svg+xml" />
+  <link rel="apple-touch-icon" href="icon-192.png" />
   <style>
     :root {
       color-scheme: light;
@@ -114,6 +116,12 @@
     .card .r .v { color: var(--v); font-weight: 600; text-align: right; font-variant-numeric: tabular-nums; }
     .card .none { color: var(--muted); font-size: 13px; }
 
+    [hidden] { display: none !important; }
+    .asof { font-size: 12px; color: var(--text-2); font-variant-numeric: tabular-nums; }
+    .now.stale .now-chip { opacity: .55; }
+    .stale-note { font-style: italic; }
+    .rawlink { font-size: 13px; color: var(--accent); text-decoration: none; }
+    .rawlink:hover { text-decoration: underline; }
     .fresh { display: inline-block; margin-top: 6px; font-size: 12px; padding: 3px 10px; border-radius: 999px; font-weight: 600; cursor: default; }
     .fresh .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; vertical-align: middle; }
     .fresh-live { background: #e7f7ed; color: #127a3e; }
@@ -155,10 +163,11 @@
       <div class="titlebar">
         <h1>Gym Occupancy Over Time</h1>
         <span id="freshness" class="fresh"></span>
+        <span id="asof" class="asof"></span>
       </div>
       <div class="header-actions">
         <a href="busyness.html" class="pagelink">Typical busyness →</a>
-        <button id="themeToggle" class="theme-toggle" title="Toggle light / dark" onclick="toggleTheme()">🌙</button>
+        <button id="themeToggle" type="button" class="theme-toggle" title="Toggle light / dark">🌙</button>
       </div>
     </header>
 
@@ -169,18 +178,19 @@
       <div class="month-row" id="monthRow"></div>
       <div class="ctrl-row ctrl-day">
         <span class="lbl">Day</span>
-        <button class="pbtn day-arrow" onclick="stepDay(-1)" title="Previous day" aria-label="Previous day">◀</button>
-        <span class="day-label" id="dayLabel" onclick="goDay()" title="View this day"></span>
-        <button id="dayNext" class="pbtn day-arrow" onclick="stepDay(1)" title="Next day" aria-label="Next day">▶</button>
-        <button class="btn-ghost" onclick="showToday()">Today</button>
-        <span class="sep-v"></span>
-        <span class="lbl lbl-inline">Custom</span>
-        <input type="date" id="fromDate" class="date-input">
-        <span class="dash">–</span>
-        <input type="date" id="toDate" class="date-input">
-        <button id="refreshRangeBtn" class="refresh-btn" onclick="refreshDataRange()">Go</button>
+        <button id="dayPrev" type="button" class="pbtn day-arrow" title="Previous day" aria-label="Previous day">◀</button>
+        <span class="day-label" id="dayLabel" title="View this day"></span>
+        <button id="dayNext" type="button" class="pbtn day-arrow" title="Next day" aria-label="Next day">▶</button>
+        <button id="todayBtn" type="button" class="btn-ghost">Today</button>
+        <span class="sep-v local-only" hidden></span>
+        <span class="lbl lbl-inline local-only" hidden>Custom</span>
+        <input type="date" id="fromDate" class="date-input local-only" hidden>
+        <span class="dash local-only" hidden>–</span>
+        <input type="date" id="toDate" class="date-input local-only" hidden>
+        <button id="refreshRangeBtn" type="button" class="refresh-btn local-only" hidden>Go</button>
         <span class="spacer"></span>
-        <button id="downloadBtn" class="btn-ghost" onclick="downloadAllCSVs()">Download CSVs</button>
+        <button id="downloadBtn" type="button" class="btn-ghost local-only" hidden>Download CSVs</button>
+        <a class="rawlink public-only" hidden href="https://github.com/gordon2/ronimis-data" target="_blank" rel="noopener noreferrer">Raw data (CSV) on GitHub ↗</a>
         <span id="status" class="status"></span>
       </div>
     </div>
@@ -188,6 +198,7 @@
     <div class="chart-wrap">
       <canvas id="chart"></canvas>
       <div id="chartLoader" class="loader" hidden><span class="spinner"></span>Loading…</div>
+      <div id="chartEmpty" class="loader" hidden>No data for this period</div>
     </div>
 
     <p class="caveat">The gyms count entries, not exits: a visitor is dropped from the
@@ -202,550 +213,9 @@
     </div>
   </div>
 
-  <script src="https://cdn.jsdelivr.net/npm/chart.js@4"></script>
-  <script src="https://cdn.jsdelivr.net/npm/chartjs-adapter-date-fns@3"></script>
-  <script src="https://cdn.jsdelivr.net/npm/chartjs-plugin-annotation@3"></script>
-  <script>
-    // The UMD global for chartjs-plugin-annotation@3 is 'chartjs-plugin-annotation'
-    const AnnotationPlugin = window['chartjs-plugin-annotation'] || window.ChartAnnotation;
-    if (AnnotationPlugin) Chart.register(AnnotationPlugin);
-  </script>
-  <script>
-    const ctx = document.getElementById('chart');
-    const DAY_FULL = { Mon:'Monday', Tue:'Tuesday', Wed:'Wednesday', Thu:'Thursday', Fri:'Friday', Sat:'Saturday', Sun:'Sunday' };
-    const GYM_COLORS = { 'Hipodroom':'#36A2EB', 'Mustika':'#FF6384', 'T1':'#FF9F40', 'Suur-Paala':'#4BC0C0' };
-    const FALLBACK = ['#9966FF', '#FFCD56', '#C9CBCF', '#8DD17E'];
-    function colorFor(name, i) { return GYM_COLORS[name] || FALLBACK[i % FALLBACK.length]; }
-
-    let datasets = [];
-    let chart;
-    let meta = { months: [], dataStart: '', dataEnd: '' };
-    let period = { mode: 'all' }; // all | year | month | today | custom
-    let applySeq = 0; // guards against overlapping apply() calls racing each other
-    let typical = null; // { days:[...], byName: { gym: avg[7][24] } } — for "right now vs usual"
-    let curDay = todayStr(); // day-stepper cursor; persists across mode switches so stepping resumes
-    let lastStatus = null; // latest /status payload, so the gyms row can re-render on chart changes
-    let hiddenGyms = new Set();
-    try { hiddenGyms = new Set(JSON.parse(localStorage.hiddenGyms || '[]')); } catch (e) {}
-
-    // ---- chart ----
-    // Typical spacing between consecutive points (= the bucket size). Used to set a
-    // gap threshold relative to the data's resolution, so only real collector
-    // outages break the line — not the normal step between buckets.
-    function typicalSpacingMs(data) {
-      let best = null;
-      data.forEach(ds => { if (!best || ds.data.length > best.data.length) best = ds; });
-      if (!best || best.data.length < 2) return null;
-      const deltas = [];
-      for (let i = 1; i < best.data.length; i++) {
-        const d = new Date(best.data[i].x).getTime() - new Date(best.data[i - 1].x).getTime();
-        if (d > 0) deltas.push(d);
-      }
-      if (!deltas.length) return null;
-      deltas.sort((a, b) => a - b);
-      return deltas[Math.floor(deltas.length / 2)]; // median
-    }
-
-    // Chart.js auto-picks the axis unit from range + canvas width, and on a wide
-    // canvas a short (~1-2 week) range gets 'hour' ticks. Pick the unit ourselves.
-    function pickTimeUnit() {
-      let min = Infinity, max = -Infinity;
-      datasets.forEach(ds => ds.data.forEach(p => {
-        const t = new Date(p.x).getTime();
-        if (t < min) min = t;
-        if (t > max) max = t;
-      }));
-      if (!isFinite(min) || !isFinite(max)) return 'day';
-      const days = (max - min) / 86400000;
-      if (days <= 2.5) return 'hour';
-      if (days <= 120) return 'day';
-      return 'month';
-    }
-
-    // Build the chart from datasets returned directly by the generate endpoint
-    // (no shared gym-data.json fetch — that was racy across overlapping requests).
-    function renderDatasets(data) {
-      data = data || [];
-      let total = 0;
-      data.forEach(ds => total += ds.data.length);
-      const showPoints = total <= 1500;
-      const med = typicalSpacingMs(data);
-      const spanGapsMs = med ? med * 3 : 3 * 60 * 60 * 1000;
-      datasets = data.map((ds, i) => ({
-        ...ds,
-        data: ds.data.map(point => ({ ...point, x: point.x.replace(/[+-]\d{2}:\d{2}$/, '') })),
-        parsing: { xAxisKey: 'x', yAxisKey: 'y' },
-        spanGaps: spanGapsMs, // break the line only across real gaps (> 3x the bucket step)
-        pointRadius: showPoints ? 2 : 0,
-        borderWidth: 2,
-        borderColor: colorFor(ds.label, i),
-        backgroundColor: colorFor(ds.label, i),
-        pointBackgroundColor: colorFor(ds.label, i),
-        hidden: hiddenGyms.has(ds.label)
-      }));
-      updateChart();
-      renderGymsRow();
-    }
-
-    function toggleGym(name) {
-      if (hiddenGyms.has(name)) hiddenGyms.delete(name); else hiddenGyms.add(name);
-      try { localStorage.hiddenGyms = JSON.stringify([...hiddenGyms]); } catch (e) {}
-      datasets.forEach(ds => { ds.hidden = hiddenGyms.has(ds.label); });
-      if (chart) chart.update('none');
-      renderGymsRow();
-    }
-
-    // ---- theme (light / dark) ----
-    function isDark() {
-      const t = document.documentElement.getAttribute('data-theme');
-      if (t === 'dark') return true;
-      if (t === 'light') return false;
-      return window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
-    }
-    function chartColors() {
-      return isDark()
-        ? { text: '#c9c9c9', grid: 'rgba(255,255,255,0.08)', sep: 'rgba(255,255,255,0.22)' }
-        : { text: '#666666', grid: 'rgba(0,0,0,0.06)', sep: 'rgba(0,0,0,0.35)' };
-    }
-    function updateThemeButton() { const b = document.getElementById('themeToggle'); if (b) b.textContent = isDark() ? '☀️' : '🌙'; }
-    function setTheme(mode) {
-      if (mode === 'auto') { document.documentElement.removeAttribute('data-theme'); try { localStorage.removeItem('gymTheme'); } catch (e) {} }
-      else { document.documentElement.setAttribute('data-theme', mode); try { localStorage.gymTheme = mode; } catch (e) {} }
-      updateThemeButton();
-      if (chart) updateChart();
-    }
-    function toggleTheme() { setTheme(isDark() ? 'light' : 'dark'); }
-
-    function getDaySeparators() {
-      const uniqueDays = new Set();
-      datasets.forEach(dataset => dataset.data.forEach(point => {
-        const d = new Date(point.x);
-        uniqueDays.add(d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0'));
-      }));
-      // Skip per-day lines on wide ranges — they turn into unreadable clutter
-      if (uniqueDays.size > 40) return {};
-      const separators = {};
-      Array.from(uniqueDays).sort().forEach((dayKey, index) => {
-        separators[`day${index}`] = {
-          type: 'line', xMin: dayKey + ' 00:00', xMax: dayKey + ' 00:00',
-          borderColor: chartColors().sep, borderWidth: 1, borderDash: [5, 5]
-        };
-      });
-      return separators;
-    }
-
-    function updateChart() {
-      const unit = pickTimeUnit();
-      const tc = chartColors();
-      if (chart) {
-        chart.data.datasets = datasets;
-        chart.options.scales.x.time.unit = unit;
-        chart.options.scales.x.ticks.color = tc.text;
-        chart.options.scales.y.ticks.color = tc.text;
-        chart.options.scales.x.grid.color = tc.grid;
-        chart.options.scales.y.grid.color = tc.grid;
-        chart.options.scales.y.title.color = tc.text;
-        chart.options.plugins.annotation.annotations = getDaySeparators();
-        chart.update();
-        return;
-      }
-      chart = new Chart(ctx, {
-        type: 'line',
-        data: { datasets },
-        options: {
-          normalized: true,
-          maintainAspectRatio: false,
-          interaction: { mode: 'nearest', intersect: false },
-          animation: false,
-          scales: {
-            x: {
-              type: 'time',
-              time: {
-                unit: unit,
-                tooltipFormat: 'yyyy-MM-dd HH:mm',
-                displayFormats: { hour: 'HH:mm', day: 'MMM dd', week: 'MMM dd', month: 'MMM yyyy' }
-              },
-              ticks: { autoSkip: true, maxRotation: 0, color: tc.text },
-              grid: { color: tc.grid }
-            },
-            y: { beginAtZero: true, title: { display: true, text: 'Entries (last 3h)', color: tc.text }, ticks: { color: tc.text }, grid: { color: tc.grid } }
-          },
-          plugins: {
-            annotation: { annotations: getDaySeparators() },
-            legend: { display: false },
-            tooltip: {
-              callbacks: {
-                title: (items) => new Date(items[0].raw.x).toLocaleString('en-US', {
-                  weekday: 'short', year: 'numeric', month: 'short', day: 'numeric',
-                  hour: '2-digit', minute: '2-digit', hour12: false
-                }),
-                label: (item) => item.dataset.label + ': ' + Math.round(item.raw.y),
-                // Named once per tooltip rather than on every series line.
-                footer: () => 'entries in the last 3h, not people inside'
-              }
-            }
-          },
-          elements: { line: { tension: 0.2 } }
-        }
-      });
-    }
-
-    // ---- period switcher ----
-    function lastDay(y, m) { return new Date(y, m, 0).getDate(); }
-    function pad(n) { return String(n).padStart(2, '0'); }
-    function monthShort(ym) { return new Date(2000, Number(ym.split('-')[1]) - 1, 1).toLocaleString('en-US', { month: 'short' }); }
-    function monthLong(ym) { const [y, m] = ym.split('-').map(Number); return new Date(y, m - 1, 1).toLocaleString('en-US', { month: 'long', year: 'numeric' }); }
-    function todayStr() { const t = new Date(); return t.getFullYear() + '-' + pad(t.getMonth() + 1) + '-' + pad(t.getDate()); }
-    function addDays(dayStr, delta) { const [y, m, d] = dayStr.split('-').map(Number); const dt = new Date(y, m - 1, d + delta); return dt.getFullYear() + '-' + pad(dt.getMonth() + 1) + '-' + pad(dt.getDate()); }
-    function dayLabelText(dayStr) { const [y, m, d] = dayStr.split('-').map(Number); return new Date(y, m - 1, d).toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' }); }
-
-    function periodRange() {
-      if (period.mode === 'all') return { from: meta.dataStart, to: meta.dataEnd };
-      if (period.mode === 'year') return { from: period.year + '-01-01', to: period.year + '-12-31' };
-      if (period.mode === 'month') { const [y, m] = period.month.split('-').map(Number); return { from: period.month + '-01', to: period.month + '-' + pad(lastDay(y, m)) }; }
-      if (period.mode === 'day') return { from: period.day, to: period.day };
-      return { from: document.getElementById('fromDate').value, to: document.getElementById('toDate').value };
-    }
-    function periodLabel() {
-      if (period.mode === 'all') return 'all data';
-      if (period.mode === 'year') return period.year;
-      if (period.mode === 'month') return monthLong(period.month);
-      if (period.mode === 'day') return dayLabelText(period.day);
-      const r = periodRange(); return r.from + ' → ' + r.to;
-    }
-
-    function mkBtn(label, active, onclick) {
-      const b = document.createElement('button');
-      b.className = 'pbtn' + (active ? ' active' : '');
-      b.textContent = label;
-      b.onclick = onclick;
-      return b;
-    }
-    function renderPeriod() {
-      const years = [...new Set(meta.months.map(m => m.slice(0, 4)))].sort();
-      const yr = document.getElementById('yearRow');
-      yr.innerHTML = '';
-      const lbl = document.createElement('span'); lbl.className = 'lbl'; lbl.textContent = 'Period'; yr.appendChild(lbl);
-      yr.appendChild(mkBtn('All data', period.mode === 'all', () => { period = { mode: 'all' }; apply(); }));
-      years.forEach(y => yr.appendChild(mkBtn(y, period.mode !== 'all' && period.year === y, () => { period = { mode: 'year', year: y }; apply(); })));
-
-      const mr = document.getElementById('monthRow');
-      mr.innerHTML = '';
-      if (period.year) {
-        meta.months.filter(m => m.slice(0, 4) === period.year).forEach(m => {
-          mr.appendChild(mkBtn(monthShort(m), period.mode === 'month' && period.month === m, () => { period = { mode: 'month', year: period.year, month: m }; apply(); }));
-        });
-      }
-    }
-
-    // ---- insights ----
-    async function renderInsights(range, seq) {
-      const cards = document.getElementById('cards');
-      document.getElementById('insightsTitle').textContent = 'Insights · ' + periodLabel();
-      try {
-        const res = await fetch('busyness-data?from=' + range.from + '&to=' + range.to);
-        const d = await res.json();
-        if (seq !== undefined && seq !== applySeq) return; // superseded by a newer selection
-        const days = d.days;
-        if (!d.locations || !d.locations.length) { cards.innerHTML = '<p class="none">No data for this period.</p>'; return; }
-        cards.innerHTML = '';
-        d.locations.forEach((loc, i) => cards.appendChild(insightCard(loc, days, i)));
-      } catch (e) {
-        if (seq === undefined || seq === applySeq) cards.innerHTML = '<p class="none">Could not load insights.</p>';
-      }
-    }
-
-    function insightCard(loc, days, idx) {
-      // daily total over open hours; weekly hourly average
-      let dayTotal = days.map((_, dd) => { let s = 0, has = false; for (let h = 0; h < 24; h++) if (loc.samples[dd][h] > 0) { s += loc.avg[dd][h]; has = true; } return has ? s : null; });
-      let bD = null, qD = null;
-      days.forEach((_, dd) => { if (dayTotal[dd] == null) return; if (bD == null || dayTotal[dd] > dayTotal[bD]) bD = dd; if (qD == null || dayTotal[dd] < dayTotal[qD]) qD = dd; });
-
-      let hourAvg = [];
-      for (let h = 0; h < 24; h++) { let s = 0, c = 0; for (let dd = 0; dd < 7; dd++) if (loc.samples[dd][h] > 0) { s += loc.avg[dd][h]; c++; } hourAvg[h] = c ? s / c : null; }
-      let bH = null;
-      hourAvg.forEach((v, h) => { if (v == null) return; if (bH == null || v > hourAvg[bH]) bH = h; });
-      // Best time to go = quietest hour still within the gym's active window
-      // (typical use >= 25% of the peak hour), so it never returns dead-of-night hours.
-      let best = null;
-      if (bH != null && hourAvg[bH] > 0) {
-        const activeThreshold = hourAvg[bH] * 0.25;
-        hourAvg.forEach((v, h) => {
-          if (v == null || v < activeThreshold) return;
-          if (best == null || v < hourAvg[best]) best = h;
-        });
-      }
-
-      let peak = { v: -1, d: 0, h: 0 };
-      for (let dd = 0; dd < 7; dd++) for (let h = 0; h < 24; h++) if (loc.avg[dd][h] > peak.v) peak = { v: loc.avg[dd][h], d: dd, h };
-
-      const card = document.createElement('div'); card.className = 'card';
-      const hh = h => pad(h) + ':00';
-      const rows = [];
-      if (bD != null) rows.push(['Busiest day', DAY_FULL[days[bD]]]);
-      if (qD != null) rows.push(['Quietest day', DAY_FULL[days[qD]]]);
-      if (bH != null) rows.push(['Busiest time', hh(bH)]);
-      if (best != null) rows.push(['Best time to go', hh(best)]);
-      if (peak.v >= 0) rows.push(['Typical peak', Math.round(peak.v) + ' · ' + days[peak.d] + ' ' + hh(peak.h)]);
-
-      card.innerHTML = '<h3><span class="dot" style="background:' + colorFor(loc.name, idx) + '"></span>' + loc.name + '</h3>' +
-        (rows.length ? rows.map(r => '<div class="r"><span class="k">' + r[0] + '</span><span class="v">' + r[1] + '</span></div>').join('')
-                     : '<div class="none">Not enough data.</div>');
-      return card;
-    }
-
-    // ---- apply / actions ----
-    function showLoader() { const l = document.getElementById('chartLoader'); if (l) l.hidden = false; }
-    function hideLoader() { const l = document.getElementById('chartLoader'); if (l) l.hidden = true; }
-
-    async function apply(urlMode) {
-      const seq = ++applySeq;
-      const status = document.getElementById('status');
-      renderPeriod();
-      updateDayNav();
-      writeURL(urlMode || 'push');
-      const range = periodRange();
-      if (!range.from || !range.to) { status.textContent = '✗ Pick both dates'; setTimeout(() => status.textContent = '', 3000); return; }
-      showLoader();
-      try {
-        const gen = await fetch('/generate-data-range', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(range) });
-        if (seq !== applySeq) return; // a newer selection superseded this one
-        const r = await gen.json();
-        if (seq !== applySeq) return;
-        if (!gen.ok || !r.success) throw new Error(r.error || 'failed');
-        renderDatasets(r.datasets);
-        hideLoader();
-        await renderInsights(range, seq);
-      } catch (e) {
-        if (seq !== applySeq) return;
-        // No data in range is a normal outcome (e.g. a month with a gap)
-        renderDatasets([]);
-        hideLoader();
-        await renderInsights(range, seq);
-      }
-    }
-
-    function refreshDataRange() { period = { mode: 'custom' }; apply(); }
-    function showToday() { curDay = todayStr(); period = { mode: 'day', day: curDay }; apply(); }
-    function stepDay(delta) { curDay = addDays(curDay, delta); period = { mode: 'day', day: curDay }; apply(); }
-    function goDay() { period = { mode: 'day', day: curDay }; apply(); } // click the date label to view that day
-    function updateDayNav() {
-      const label = document.getElementById('dayLabel');
-      if (!label) return;
-      // Keep the day cursor in sync: it follows an explicit day, adopts a custom
-      // single-day range, and otherwise persists so stepping resumes where it left off.
-      if (period.mode === 'day') curDay = period.day;
-      else if (period.mode === 'custom') {
-        const f = document.getElementById('fromDate').value, t = document.getElementById('toDate').value;
-        if (f && t && f === t) curDay = f;
-      }
-      label.textContent = dayLabelText(curDay);
-      label.classList.toggle('active', period.mode === 'day' && period.day === curDay);
-      const next = document.getElementById('dayNext');
-      if (next) next.disabled = curDay >= todayStr();
-    }
-
-    function downloadAllCSVs() {
-      const link = document.createElement('a');
-      link.href = '/download-csvs'; link.download = 'gym-stats-data.zip';
-      document.body.appendChild(link); link.click(); document.body.removeChild(link);
-    }
-
-    // ---- shareable URL (?month=YYYY-MM | ?year=YYYY | ?from=&to= | ?period=all|today) ----
-    function buildQuery() {
-      const p = new URLSearchParams();
-      if (period.mode === 'all') p.set('period', 'all');
-      else if (period.mode === 'day') p.set('day', period.day);
-      else if (period.mode === 'year') p.set('year', period.year);
-      else if (period.mode === 'month') p.set('month', period.month);
-      else if (period.mode === 'custom') { const r = periodRange(); if (r.from) p.set('from', r.from); if (r.to) p.set('to', r.to); }
-      return p.toString();
-    }
-
-    // 'push' adds a history entry (user selections → Back/Forward walks them);
-    // 'replace' rewrites the current entry (initial load, no phantom entry);
-    // 'none' leaves history untouched (rendering in response to popstate).
-    function writeURL(mode) {
-      if (mode === 'none') return;
-      const qs = buildQuery();
-      if (mode === 'push' && ('?' + qs) === location.search) return; // skip duplicate entry
-      const url = qs ? ('?' + qs) : location.pathname;
-      if (mode === 'push') history.pushState(null, '', url);
-      else history.replaceState(null, '', url);
-    }
-
-    function readURL() {
-      const p = new URLSearchParams(location.search);
-      const month = p.get('month');
-      if (month && /^\d{4}-\d{2}$/.test(month)) return { mode: 'month', year: month.slice(0, 4), month };
-      const year = p.get('year');
-      if (year && /^\d{4}$/.test(year)) return { mode: 'year', year };
-      const day = p.get('day');
-      if (day && /^\d{4}-\d{2}-\d{2}$/.test(day)) return { mode: 'day', day };
-      const from = p.get('from'), to = p.get('to');
-      if (from && to) { document.getElementById('fromDate').value = from; document.getElementById('toDate').value = to; return { mode: 'custom' }; }
-      const per = p.get('period');
-      if (per === 'all') return { mode: 'all' };
-      if (per === 'today') return { mode: 'day', day: todayStr() };
-      return null;
-    }
-
-    // ---- init ----
-    function defaultPeriod() {
-      if (meta.months.length) {
-        const latest = meta.months[meta.months.length - 1];
-        return { mode: 'month', year: latest.slice(0, 4), month: latest };
-      }
-      return { mode: 'all' };
-    }
-
-    // Back/Forward: the browser has already changed the URL — re-read it and
-    // re-render, without writing a new history entry.
-    window.addEventListener('popstate', () => {
-      period = readURL() || defaultPeriod();
-      apply('none');
-    });
-
-    // ---- data freshness badge ----
-    function formatAge(s) {
-      if (s < 60) return s + 's';
-      if (s < 3600) return Math.floor(s / 60) + 'm';
-      if (s < 86400) { const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60); return h + 'h' + (m ? ' ' + m + 'm' : ''); }
-      const d = Math.floor(s / 86400), h = Math.floor((s % 86400) / 3600); return d + 'd' + (h ? ' ' + h + 'h' : '');
-    }
-    // One chip per gym, merging two jobs: live status (count now vs typical for the
-    // current Tallinn weekday+hour) and the chart filter (click to show/hide its line).
-    // Built from the union of gyms that are live and gyms present in the chart, so a
-    // gym missing from either side still gets a chip.
-    function renderGymsRow() {
-      const row = document.getElementById('nowRow');
-      if (!row) return;
-
-      const status = lastStatus || {};
-      const live = (status.locations || []);
-      const liveByName = {};
-      live.forEach(l => { liveByName[l.name] = l; });
-      const inChart = new Set(datasets.map(d => d.label));
-
-      const names = [...live.map(l => l.name), ...datasets.map(d => d.label).filter(n => !liveByName[n])];
-      if (!names.length) { row.innerHTML = ''; return; }
-
-      // Comparison needs both the typical grid and a live timestamp that isn't stale.
-      let dayIdx = null, hour = null;
-      const fresh = status.latest && status.ageSeconds != null && status.ageSeconds >= 0 && status.ageSeconds < 1800;
-      if (fresh && typical) {
-        const dp = status.latest.slice(0, 10).split('-').map(Number);
-        hour = parseInt(status.latest.slice(11, 13), 10);
-        dayIdx = (new Date(dp[0], dp[1] - 1, dp[2]).getDay() + 6) % 7; // Mon=0
-      }
-
-      // "Quietest now": least crowded relative to each gym's own typical peak, so
-      // bigger gyms don't always win. Only over gyms with fresh live data + a peak.
-      let quietest = null;
-      if (fresh && typical) {
-        let best = Infinity;
-        names.forEach(name => {
-          const l = liveByName[name], grid = typical.byName[name];
-          if (!l || !grid) return;
-          let peak = 0;
-          for (let d = 0; d < 7; d++) for (let h = 0; h < 24; h++) if (grid[d][h] > peak) peak = grid[d][h];
-          if (peak < 1) return;
-          const ratio = l.count / peak;
-          if (ratio < best) { best = ratio; quietest = name; }
-        });
-      }
-
-      row.innerHTML = '';
-      const lbl = document.createElement('span');
-      lbl.className = 'lbl';
-      lbl.textContent = 'Gyms';
-      row.appendChild(lbl);
-      if (quietest) {
-        const q = document.createElement('span');
-        q.className = 'quietest';
-        q.title = 'Least crowded right now relative to how busy it usually gets';
-        q.innerHTML = '<span class="dot" style="background:' + colorFor(quietest, names.indexOf(quietest)) + '"></span>Quietest now: <b>' + quietest + '</b>';
-        row.appendChild(q);
-      }
-
-      names.forEach((name, i) => {
-        const l = liveByName[name];
-        const chip = document.createElement('div');
-        const filterable = inChart.has(name);
-        chip.className = 'now-chip' + (hiddenGyms.has(name) ? ' off' : '') + (filterable ? '' : ' static') + (name === quietest ? ' is-quietest' : '');
-        chip.title = filterable
-          ? (hiddenGyms.has(name) ? 'Click to show on the chart' : 'Click to hide on the chart')
-          : 'No data in the selected period';
-
-        let html = '<span class="nm"><span class="dot" style="background:' + colorFor(name, i) + '"></span>' + name + '</span>';
-        if (l && fresh) {
-          html += '<span class="cnt">' + l.count + '</span>';
-          const grid = typical && typical.byName[name];
-          if (grid && dayIdx != null && grid[dayIdx] && grid[dayIdx][hour] >= 0) {
-            const typ = grid[dayIdx][hour];
-            if (typ >= 1) {
-              let cls, arrow, word;
-              if (l.count > typ * 1.25) { cls = 'now-cmp-busier'; arrow = '↑'; word = 'busier than usual'; }
-              else if (l.count < typ * 0.75) { cls = 'now-cmp-quieter'; arrow = '↓'; word = 'quieter than usual'; }
-              else { cls = 'now-cmp-usual'; arrow = '≈'; word = 'about usual'; }
-              html += '<span class="' + cls + '">' + arrow + ' ' + word + ' (typ. ~' + Math.round(typ) + ')</span>';
-            } else {
-              html += '<span class="now-cmp-usual">usually empty now</span>';
-            }
-          }
-        }
-        chip.innerHTML = html;
-        if (filterable) chip.onclick = () => toggleGym(name);
-        row.appendChild(chip);
-      });
-    }
-
-    async function pollStatus() {
-      const el = document.getElementById('freshness');
-      try {
-        const s = await (await fetch('status', { cache: 'no-store' })).json();
-        lastStatus = s;
-        if (!s.latest || s.ageSeconds == null || s.ageSeconds < 0) {
-          el.className = 'fresh fresh-stale'; el.innerHTML = '<span class="dot"></span>No data collected'; el.title = '';
-          renderGymsRow(); return;
-        }
-        const age = s.ageSeconds;
-        let cls, label;
-        if (age < 300) { cls = 'fresh-live'; label = 'Live · updated ' + formatAge(age) + ' ago'; }
-        else if (age < 1800) { cls = 'fresh-delayed'; label = 'Delayed · ' + formatAge(age) + ' ago'; }
-        else { cls = 'fresh-stale'; label = 'Collection stalled · ' + formatAge(age) + ' ago'; }
-        el.className = 'fresh ' + cls;
-        el.innerHTML = '<span class="dot"></span>' + label;
-        el.title = (s.locations || []).map(l => l.name + ': ' + l.count).join('   ·   ');
-        // Always render the row: when data is stale the live counts drop off, but the
-        // chart filters must stay available.
-        renderGymsRow();
-      } catch (e) {
-        el.className = 'fresh fresh-stale'; el.innerHTML = '<span class="dot"></span>status unavailable';
-        renderGymsRow();
-      }
-    }
-
-    async function init() {
-      try {
-        const res = await fetch('busyness-data');
-        const d = await res.json();
-        meta = { months: d.months || [], dataStart: d.dataStart || '', dataEnd: d.dataEnd || '' };
-        typical = { days: d.days || [], byName: {} };
-        (d.locations || []).forEach(l => { typical.byName[l.name] = l.avg; });
-      } catch (e) { /* fall back to all */ }
-      period = readURL() || defaultPeriod();
-      apply('replace'); // normalize the initial entry; don't add a phantom one
-    }
-    updateThemeButton();
-    if (window.matchMedia) {
-      window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {
-        let explicit = false; try { explicit = !!localStorage.gymTheme; } catch (e) {}
-        if (!explicit) { updateThemeButton(); if (chart) updateChart(); }
-      });
-    }
-    init().then(pollStatus);
-    setInterval(pollStatus, 60000);
-  </script>
+  <script src="vendor/chart.umd.min.js"></script>
+  <script src="vendor/chartjs-adapter-date-fns.bundle.min.js"></script>
+  <script src="vendor/chartjs-plugin-annotation.min.js"></script>
+  <script src="dashboard.js"></script>
 </body>
 </html>

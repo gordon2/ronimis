@@ -1,0 +1,22 @@
+# Third-party browser libraries, vendored unchanged from the npm tarballs.
+# "npm integrity" is dist.integrity of the tarball as published on the npm
+# registry (verified against the downloaded tarball); "file sha512" is the
+# hex digest of the extracted dist file kept in this directory.
+
+chart.umd.min.js
+  package:        chart.js 4.5.1
+  license:        MIT
+  npm integrity:  sha512-GIjfiT9dbmHRiYi6Nl2yFCq7kkwdkp1W/lp2J99rX0yo9tgJGn3lKQATztIjb5tVtevcBtIdICNWqlq5+E8/Pw==
+  file sha512:    5a85622a1283e2a2365abb9266abfdfa4bcce167c585431008b3784250d3b79694e7a7cb432da0628c5622a9449d7a89cbff80739abf864d6859faa730387030
+
+chartjs-adapter-date-fns.bundle.min.js
+  package:        chartjs-adapter-date-fns 3.0.0
+  license:        MIT
+  npm integrity:  sha512-Rs3iEB3Q5pJ973J93OBTpnP7qoGwvq3nUnoMdtxO+9aoJof7UFcRbWcIDteXuYd1fgAvct/32T9qaLyLuZVwCg==
+  file sha512:    54f50ddec2b925c7bc955b9559f4d9a253be043a1d50716ad50b0d1e6b3331b2a962b4338c2c6f0b41431bb8a058260172c143a6a85c56ae2c43ce753aa8403e
+
+chartjs-plugin-annotation.min.js
+  package:        chartjs-plugin-annotation 3.1.0
+  license:        MIT
+  npm integrity:  sha512-EkAed6/ycXD/7n0ShrlT1T2Hm3acnbFhgkIEJLa0X+M6S16x0zwj1Fv4suv/2bwayCT3jGPdAtI9uLcAMToaQQ==
+  file sha512:    f0c9ed322cf23c8624723a03918aa0ad03ae58e66ca7ddb3959f5deccd91086d2cd59b9af07db5e69d8f76cc52eea83fe212eb1eb74fb198156695e1787613f9
