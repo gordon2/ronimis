@@ -86,7 +86,7 @@ EVIL_PATH=$'2025/gym-stats-20251003.csv\n::warning::injected'
 TREE_CASES=(
   "proper tree|accept||100644:2025/gym-stats-20251003.csv:csv 100644:2026/gym-stats-20260101.csv:csv"
   "symlink|reject|not a regular file: 2025/gym-stats-20251004.csv|100644:2025/gym-stats-20251003.csv:csv 120000:2025/gym-stats-20251004.csv:../../etc/passwd"
-  "extra file|reject|unexpected path: README.md|100644:2025/gym-stats-20251003.csv:csv 100644:README.md:hello"
+  "extra file|reject|unexpected path: (README\.md|\(a name that is not shown\))|100644:2025/gym-stats-20251003.csv:csv 100644:README.md:hello"
   "file outside its year folder|reject|not in its year's folder|100644:2025/gym-stats-20260101.csv:csv"
   "executable file|reject|not a regular file|100755:2025/gym-stats-20251003.csv:csv"
   "submodule|reject|not a regular file: 2025/gym-stats-20251004.csv|100644:2025/gym-stats-20251003.csv:csv 160000:2025/gym-stats-20251004.csv:0123456789abcdef0123456789abcdef01234567"

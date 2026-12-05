@@ -91,7 +91,8 @@ by `deploy-local.sh`) runs it at load and every hour. Each run:
 - commits only when something changed, with a neutral author, UTC times and a
   fixed message;
 - refuses to commit or push if the new lines contain a value from
-  `gym-config.env` or credential-looking text (the log names only the pattern
+  `gym-config.env` (read the way the collector reads it, with `source` in a
+  throwaway subshell, and line by line as well) or credential-looking text (the log names only the pattern
   and the file) — the uploads then stay stopped until someone looks;
 - before a push, checks every outgoing commit on its own: a single parent, made
   by the upload script, only regular CSV files in the expected places, and no

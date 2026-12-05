@@ -62,6 +62,16 @@ safe() {
   local s=${1:0:200}
   printf '%s' "${s//[^A-Za-z0-9._\/-]/?}"
 }
+# shown <path>: the path for the log if it has the shape of a data file name;
+# any other name is not printed (a file committed by hand could be named after
+# a secret).
+shown() {
+  if [[ $1 =~ ^(20[0-9][0-9]/)?gym-stats-20[0-9]{6}\.csv$ ]]; then
+    printf '%s' "$1"
+  else
+    printf '(a name that is not shown)'
+  fi
+}
 
 tmpd=""
 newclone=""
@@ -94,21 +104,21 @@ check_tree() {
     [ "$meta" != "$rec" ] || die "malformed tree entry"
     read -r mode type obj size extra <<< "$meta"
     [ "$mode" = 100644 ] && [ "$type" = blob ] ||
-      die "not a regular file: $(safe "$path") ($(safe "$mode $type"))"
-    [[ $obj =~ $re_obj ]] || die "bad object id for $(safe "$path")"
-    [[ $size =~ ^[0-9]+$ ]] || die "unknown size for $(safe "$path")"
-    [ -z "$extra" ] || die "malformed tree entry for $(safe "$path")"
+      die "not a regular file: $(shown "$path") ($(safe "$mode $type"))"
+    [[ $obj =~ $re_obj ]] || die "bad object id for $(shown "$path")"
+    [[ $size =~ ^[0-9]+$ ]] || die "unknown size for $(shown "$path")"
+    [ -z "$extra" ] || die "malformed tree entry for $(shown "$path")"
     if [[ $path =~ $re_path ]]; then
       year=${BASH_REMATCH[1]} name=${BASH_REMATCH[2]} date=${BASH_REMATCH[3]}
-      [ "$year" = "${date:0:4}" ] || die "file is not in its year's folder: $(safe "$path")"
+      [ "$year" = "${date:0:4}" ] || die "file is not in its year's folder: $(shown "$path")"
     elif [ "$flat" = 1 ] && [[ $path =~ $re_flat ]]; then
       name=${BASH_REMATCH[1]}
     else
-      die "unexpected path: $(safe "$path")"
+      die "unexpected path: $(shown "$path")"
     fi
-    case $seen in *" $name "*) die "file present twice: $(safe "$name")" ;; esac
+    case $seen in *" $name "*) die "file present twice: $(shown "$name")" ;; esac
     seen="$seen$name "
-    [ "$size" -le "$MAX_FILE" ] || die "file over 20 MiB: $(safe "$path")"
+    [ "$size" -le "$MAX_FILE" ] || die "file over 20 MiB: $(shown "$path")"
     total=$((total + size))
     [ "$total" -le "$MAX_TOTAL" ] || die "data over 500 MiB in total"
     count=$((count + 1))
@@ -236,13 +246,43 @@ emit_forms() {
   printf '%s\n%s\n' "$u" "$l"
 }
 
+# sourced_values: the forms of the values the collector really gets. It reads
+# gym-config.env with `source` at the top level of its script, so the same is
+# done here, in a separate /bin/bash (inside a function, `declare` would make
+# the file's variables local): stdin from /dev/null, the file's own output and
+# errors discarded, the five keys unset first. After the source only bash
+# builtins run in that shell (the EXIT trap, so an `exit` in the file still
+# reports), so nothing the file exports reaches another process; the forms
+# leave only through fd 3, the pipe.
+SOURCE_CHILD='
+exec 3>&1
+set +eu +o pipefail
+unset API_TOKEN API_KEY PHPSESSID XSRF_TOKEN LARAVEL_SESSION
+report() {
+  set +eu
+  unset IFS
+  for k in API_TOKEN API_KEY PHPSESSID XSRF_TOKEN LARAVEL_SESSION; do
+    emit_forms "${!k-}" >&3
+  done
+}
+trap report EXIT
+cd "$2" 2> /dev/null
+. "$1" < /dev/null > /dev/null 2>&1
+'
+sourced_values() {
+  [ -f "$CONFIG" ] || return 0
+  BASH_ENV="" ENV="" /bin/bash -c "$(declare -f json_u emit_forms)$SOURCE_CHILD" sourced "$CONFIG" "$RT" 2> /dev/null || true
+}
+
 # The secret values of gym-config.env, one per line, with their JSON- and
-# URL-escaped forms. Parsed as KEY=value lines, never sourced; each value is
-# taken both literally (trimmed, outer quotes removed) and as the shell reads
-# it, so a comment or escape cannot hide it. Only bash builtins touch the
-# values: they never appear in a process's arguments or environment, and they
-# leave this function only through a pipe.
+# URL-escaped forms: the sourced values above, plus a line-by-line reading of
+# KEY=value lines (each value taken both literally — trimmed, outer quotes
+# removed — and as the shell reads it), which still works when the source
+# fails or yields nothing. Only bash builtins touch the values: they never
+# appear in a process's arguments or environment, and they leave this
+# function only through a pipe.
 secret_values() {
+  sourced_values
   local line key val LC_ALL=C
   [ -f "$CONFIG" ] || return 0
   while IFS= read -r line || [ -n "$line" ]; do
@@ -302,7 +342,7 @@ scan_diff() {
     # holds one).
     g diff --no-renames --text -U0 "$@" -- "$f" | tr '\000' '\001' |
       awk '/^@@/ { h = 1; next } h && /^\+/ { print substr($0, 2) }' > "$tmpd/added" 2> /dev/null
-    scan_text "$tmpd/added" "$(safe "$f")"
+    scan_text "$tmpd/added" "$(shown "$f")"
   done < "$tmpd/files"
 }
 
@@ -437,10 +477,10 @@ while IFS= read -r -d '' f; do
   case $f in */*) continue ;; esac
   [[ $f =~ $re_flat ]] || continue
   year=${BASH_REMATCH[1]:0:4}
-  [ -f "$BK/$f" ] && [ ! -L "$BK/$f" ] || die "$(safe "$f") in the working copy is not a regular file"
+  [ -f "$BK/$f" ] && [ ! -L "$BK/$f" ] || die "$(shown "$f") in the working copy is not a regular file"
   ensure_year_dir "$year"
   if [ -e "$BK/$year/$f" ] || [ -L "$BK/$year/$f" ]; then
-    die "$(safe "$f") exists both at the top level and in $year/"
+    die "$(shown "$f") exists both at the top level and in $year/"
   fi
   g mv -- "$f" "$year/$f"
   moved=$((moved + 1))
@@ -452,12 +492,12 @@ added=()
 for src in "$RT"/gym-stats-*.csv; do
   name=${src##*/}
   [[ $name =~ $re_flat ]] || continue
-  [ -f "$src" ] && [ ! -L "$src" ] || die "$(safe "$name") in the runtime folder is not a regular file"
+  [ -f "$src" ] && [ ! -L "$src" ] || die "$(shown "$name") in the runtime folder is not a regular file"
   year=${BASH_REMATCH[1]:0:4}
   ensure_year_dir "$year"
   dest="$BK/$year/$name"
   if [ -e "$dest" ] || [ -L "$dest" ]; then
-    [ -f "$dest" ] && [ ! -L "$dest" ] || die "$year/$(safe "$name") in the working copy is not a regular file"
+    [ -f "$dest" ] && [ ! -L "$dest" ] || die "$year/$(shown "$name") in the working copy is not a regular file"
   fi
   cmp -s "$src" "$dest" || cp "$src" "$dest"
   added+=("$year/$name")

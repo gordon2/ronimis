@@ -177,6 +177,22 @@ odd_cases=(
   "API_TOKEN=Zq7€Secret0042|Zq7${BS}u20acSecret0042"
   "API_TOKEN=Zq7/S€cret0042|Zq7${BS}/S${BS}u20ACcret0042"
   "API_TOKEN=Zq7😀Secret0042|Zq7${BS}ud83d${BS}ude00Secret0042"
+  # forms only `source` gets right (read in a subshell, as the collector does)
+  'a=b API_TOKEN=Zq7Secret0042|Zq7Secret0042'
+  'declare API_TOKEN=Zq7Secret0042|Zq7Secret0042'
+  'declare -x API_TOKEN=Zq7Secret0042|Zq7Secret0042'
+  'typeset API_TOKEN=Zq7Secret0042|Zq7Secret0042'
+  'readonly API_TOKEN=Zq7Secret0042|Zq7Secret0042'
+  'export -n API_TOKEN=Zq7Secret0042|Zq7Secret0042'
+  'API_TOKEN+=Zq7Secret0042|Zq7Secret0042'
+  'FOO=1; API_TOKEN=Zq7Secret0042|Zq7Secret0042'
+  'export FOO=1 API_TOKEN=Zq7Secret0042|Zq7Secret0042'
+  'API_TOKEN=${API_TOKEN:-Zq7Secret0042}|Zq7Secret0042'
+  "API_TOKEN=Zq7Sec${BS}"$'\n'"ret0042|Zq7Secret0042"
+  "API_TOKEN=\"Zq7Sec${BS}"$'\n'"ret0042\"|Zq7Secret0042"
+  'declare API_TOKEN=Zq7Secret0042'$'\n''exit 3|Zq7Secret0042'
+  # source fails on a syntax error before the value: the line reading finds it
+  $'(\nAPI_TOKEN=Zq7Secret0042|Zq7Secret0042'
 )
 # (the needle is after the last |, the config line may hold | itself)
 for c in "${odd_cases[@]}"; do
@@ -265,6 +281,35 @@ git -C "$BKD" checkout -q main
 git -C "$BKD" merge -q --no-ff --no-edit side 2> /dev/null
 git -C "$BKD" branch -q -D side
 outgoing_case "a merge commit" "single-parent"
+printf 'x\n' > "$BKD/$FAKE_SESSION"
+git -C "$BKD" add -A
+old_script_commit "$BKD" "Backup 2026-01-31 03:30"
+outgoing_case "a file named after a secret" "unexpected path"
+
+echo "  -- an exported secret reaches no other process's arguments or environment"
+cp "$RTD/gym-config.env" "$T/config.saved3"
+printf 'export API_TOKEN=Zq7Exported0042\nexport -n FOO=1 API_KEY=Zq7Exported0043\n' > "$RTD/gym-config.env"
+mkdir -p "$T/envbin"
+for t in git grep awk tr wc cp mv mkdir rm cmp date mktemp cut sed ssh; do
+  real=$(command -v "$t") || continue
+  printf '#!/bin/sh\n{ /usr/bin/env; printf "ARGV %%s\\n" "$*"; } >> "$ENVLOG"\nexec %s "$@"\n' "$real" > "$T/envbin/$t"
+  chmod +x "$T/envbin/$t"
+done
+export ENVLOG="$T/env.log"
+: > "$ENVLOG"
+csv_lines 20260201 > "$RTD/gym-stats-20260201.csv"
+printf '2026-02-01 11:00:00,+0200,3,T1,error,401,"Zq7Exported0042"\n' >> "$RTD/gym-stats-20260201.csv"
+PATH_SAVED=$PATH
+PATH="$T/envbin:$PATH"
+run_backup
+PATH=$PATH_SAVED
+check "an exported secret in the data: stops" [ "$RC" -ne 0 ]
+check "  and names the reason" logged "a value from gym-config.env"
+check "  the wrapped tools ran" grep -q '^ARGV .*diff --no-renames --text' "$ENVLOG"
+check "  and never saw the value" no grep -q -F -e Zq7Exported0042 -e Zq7Exported0043 "$ENVLOG"
+check "  and pushes nothing" [ "$(remote_head "$T/data.git")" = "$head_before" ]
+rm -f "$RTD/gym-stats-20260201.csv"
+cp "$T/config.saved3" "$RTD/gym-config.env"
 
 echo "  -- token file"
 csv_lines 20260102 > "$RTD/gym-stats-20260102.csv"
