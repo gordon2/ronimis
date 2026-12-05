@@ -352,6 +352,9 @@ async function loadPeriod(p, range) {
     const bres = await fetch('busyness-data?from=' + encodeURIComponent(range.from) + '&to=' + encodeURIComponent(range.to));
     return { chart: r.datasets, busyness: bres.ok ? await bres.json() : null };
   }
+  // index.json lists the days that have a snapshot; asking for any other day
+  // would only produce a 404, so it is answered as "no data" without a request.
+  if (p.mode === 'day' && meta.days.length && !meta.days.includes(p.day)) return { chart: [], busyness: null };
   const [c, b] = await Promise.all([getJSON(chartPath(p)), getJSON(busynessPath(p))]);
   return { chart: c && c.datasets, busyness: b };
 }
