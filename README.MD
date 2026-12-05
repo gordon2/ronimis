@@ -16,9 +16,25 @@ A complete gym occupancy monitoring system with data collection, web dashboard, 
 
 3. Build and start the web server:
 ```bash
-go build -o gym-server server.go
-./gym-server 8822
+go build -o gym-server .
+./gym-server            # listens on 127.0.0.1:8822; -addr to change, loopback only
 ```
+
+**Local dashboard.** `gym-server` listens on this machine only: the address
+comes from the `-addr` flag (default `127.0.0.1:8822`), and the server refuses
+any address outside loopback. Other websites open in the browser can neither
+read the dashboard's data nor start a recalculation: there is no CORS, the
+server checks the `Host` header, rejects cross-origin requests and sends
+security headers (CSP and others). `deploy-local.sh` installs the config file
+with mode 600 and runs the data upload at login and every hour.
+
+**Snapshots.** `gym-server -export <dir> -csv-dir <csv dir>` writes the
+ready-made JSON files the pages read (`index.json`, `status.json`, `chart/…`,
+`busyness/…` — per day, month, year and for all time) and exits. The local
+server keeps the same files up to date in `./snapshots` (at start, and every 2
+minutes when new data has arrived) and serves them under `/data/`. The export
+reads only regular `gym-stats-YYYYMMDD.csv` files — no symlinks, at most 20 MB
+per file and 500 MB in total.
 
 ### Linux server (systemd)
 Place the files from directory `services` to `/etc/systemd/system/`
@@ -235,6 +251,11 @@ averages), which also backs the busyness heatmap.
 
 ## Endpoints
 
+All of these exist on the local server only; the public site has just the
+static files and the snapshots.
+
+- `GET /data/...` - the snapshots (see *Snapshots* above) and `data/mode.json`
+  (`{"public":false}` locally).
 - `GET /busyness-data[?month=YYYY-MM | ?from=YYYY-MM-DD&to=YYYY-MM-DD]` - per-gym
   weekday × hour averages, samples, per-location peak, available months, data span.
 - `GET /status` - most recent reading, its age in seconds, and current per-gym
@@ -243,11 +264,10 @@ averages), which also backs the busyness heatmap.
 - `POST /generate-data-range {from,to}` - builds the time-series chart data; wide
   ranges are averaged into time buckets (adaptive, ~1200 points/series) and the
   result is cached per range + newest-CSV mtime.
-- `POST /generate-data` - same for today's file.
 - `GET /download-csvs` - all `gym-stats-*.csv` as a zip.
 
-Static assets are served from an **allowlist** (the two pages, `manifest.json` and
-the icons); `/` redirects to the dashboard. Everything else in the working
+Static assets are served from an **allowlist** (the pages, their scripts,
+`manifest.json`, the icons and `vendor/`); `/` redirects to the dashboard. Everything else in the working
 directory — notably `gym-config.env` with the API token, the raw CSVs and the
 binary — returns 404, and there is no directory listing. Use `/download-csvs` to
 get the data. Keep this in mind if you add a new asset: it must be added to
@@ -257,3 +277,7 @@ get the data. Keep this in mind if you add a new asset: it must be added to
 
 `go test` covers the fiddly logic: timezone conversion (UTC ↔ Europe/Tallinn),
 adaptive bucket selection, and downsampling.
+
+`scripts/test/run.sh` tests the publishing scripts (`fetch-data.sh`,
+`build-site.sh`, `backup.sh`, the collector's error rows) against local
+repositories and made-up configuration only — no network, no real config.
