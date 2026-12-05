@@ -2,6 +2,10 @@ package main
 
 import (
 	"math"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -309,4 +313,311 @@ func TestDownsampleDatasets(t *testing.T) {
 			t.Errorf("Y = %v, want 6", out[0].Data[0].Y)
 		}
 	})
+}
+
+// ---- local server hardening (task 1) ----
+
+// hardenedApp is the server over the sample CSVs with its snapshots exported.
+func hardenedApp(t *testing.T) (*app, http.Handler) {
+	t.Helper()
+	a := newTestApp(t, testCSVDir)
+	ds, err := a.store.load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeSnapshots(ds, a.snapshots, testNow); err != nil {
+		t.Fatal(err)
+	}
+	return a, a.routes()
+}
+
+func TestNoCORS(t *testing.T) {
+	_, h := hardenedApp(t)
+	for _, c := range []struct{ method, target, body string }{
+		{"GET", "/status", ""},
+		{"GET", "/busyness-data", ""},
+		{"POST", "/generate-data-range", rangeBody("2026-07-18", "2026-07-18")},
+		{"GET", "/data/index.json", ""},
+		{"GET", "/dashboard.html", ""},
+		{"OPTIONS", "/status", ""},
+		{"OPTIONS", "/generate-data-range", ""},
+	} {
+		rec := serve(h, c.method, c.target, c.body, withHeader("Origin", "http://localhost:8822"))
+		for k := range rec.Header() {
+			if strings.HasPrefix(strings.ToLower(k), "access-control-") {
+				t.Errorf("%s %s sets %s", c.method, c.target, k)
+			}
+		}
+		if c.method == "OPTIONS" && rec.Code == http.StatusOK {
+			t.Errorf("OPTIONS %s answered 200 (preflight support)", c.target)
+		}
+	}
+}
+
+func TestHostCheck(t *testing.T) {
+	_, h := hardenedApp(t)
+	for host, want := range map[string]int{
+		"localhost:8822":  200,
+		"127.0.0.1:8822":  200,
+		"localhost":       200,
+		"127.0.0.1":       200,
+		"localhost:9999":  200,
+		"evil.example":    403,
+		"evil.example:80": 403,
+		"localhost.evil":  403,
+		"127.0.0.1:x":     403,
+		"[::1]:8822":      403,
+		"":                403,
+	} {
+		if got := serve(h, "GET", "/status", "", withHost(host)).Code; got != want {
+			t.Errorf("Host %q → %d, want %d", host, got, want)
+		}
+	}
+}
+
+func TestCrossOriginPostRefused(t *testing.T) {
+	_, h := hardenedApp(t)
+	body := rangeBody("2026-07-18", "2026-07-18")
+	cases := []struct {
+		name string
+		opts []reqOpt
+		want int
+	}{
+		{"same-origin", []reqOpt{withHeader("Sec-Fetch-Site", "same-origin")}, 200},
+		{"no browser headers (curl)", nil, 200},
+		{"cross-site", []reqOpt{withHeader("Sec-Fetch-Site", "cross-site")}, 403},
+		{"same-site (other local port)", []reqOpt{withHeader("Sec-Fetch-Site", "same-site")}, 403},
+		{"foreign Origin without Sec-Fetch-Site", []reqOpt{withHeader("Origin", "http://evil.example")}, 403},
+		{"other localhost port Origin", []reqOpt{withHeader("Origin", "http://localhost:9999")}, 403},
+	}
+	for _, c := range cases {
+		if got := serve(h, "POST", "/generate-data-range", body, c.opts...).Code; got != c.want {
+			t.Errorf("%s → %d, want %d", c.name, got, c.want)
+		}
+	}
+}
+
+func TestSecFetchSiteOnDataEndpoints(t *testing.T) {
+	_, h := hardenedApp(t)
+	for _, target := range []string{"/status", "/busyness-data", "/download-csvs", "/data/index.json", "/data/mode.json"} {
+		for site, want := range map[string]int{"cross-site": 403, "same-site": 403, "same-origin": 200, "none": 200, "": 200} {
+			var opts []reqOpt
+			if site != "" {
+				opts = append(opts, withHeader("Sec-Fetch-Site", site))
+			}
+			if got := serve(h, "GET", target, "", opts...).Code; got != want {
+				t.Errorf("GET %s with Sec-Fetch-Site %q → %d, want %d", target, site, got, want)
+			}
+		}
+	}
+	// A link from elsewhere may still open the page itself.
+	if got := serve(h, "GET", "/dashboard.html", "", withHeader("Sec-Fetch-Site", "cross-site")).Code; got != 200 {
+		t.Errorf("cross-site navigation to the page → %d, want 200", got)
+	}
+}
+
+func TestPostContentTypeAndSize(t *testing.T) {
+	_, h := hardenedApp(t)
+	ok := rangeBody("2026-07-18", "2026-07-18")
+	if got := serve(h, "POST", "/generate-data-range", ok, withHeader("Content-Type", "text/plain")).Code; got != http.StatusUnsupportedMediaType {
+		t.Errorf("text/plain → %d, want 415", got)
+	}
+	if got := serve(h, "POST", "/generate-data-range", ok, withHeader("Content-Type", "application/x-www-form-urlencoded")).Code; got != http.StatusUnsupportedMediaType {
+		t.Errorf("form → %d, want 415", got)
+	}
+	if got := serve(h, "POST", "/generate-data-range", ok, withHeader("Content-Type", "application/json; charset=utf-8")).Code; got != 200 {
+		t.Errorf("application/json; charset=utf-8 → %d, want 200", got)
+	}
+	big := `{"from":"2026-07-18","to":"2026-07-18","pad":"` + strings.Repeat("x", 2048) + `"}`
+	if got := serve(h, "POST", "/generate-data-range", big).Code; got != http.StatusRequestEntityTooLarge {
+		t.Errorf("2 KB body → %d, want 413", got)
+	}
+	if got := serve(h, "GET", "/generate-data-range", "").Code; got != http.StatusMethodNotAllowed {
+		t.Errorf("GET /generate-data-range → %d, want 405", got)
+	}
+}
+
+func TestGenerateDataRemovedAndNothingWritten(t *testing.T) {
+	dir := copyCSVs(t)
+	a := newTestApp(t, dir)
+	h := a.routes()
+	for _, m := range []string{"GET", "POST"} {
+		// The route is gone: GET falls through to the static allowlist (404),
+		// POST to its method check (405).
+		rec := serve(h, m, "/generate-data", "{}")
+		if rec.Code != http.StatusNotFound && rec.Code != http.StatusMethodNotAllowed {
+			t.Errorf("%s /generate-data → %d, want 404/405", m, rec.Code)
+		}
+		if strings.Contains(rec.Body.String(), "success") {
+			t.Errorf("%s /generate-data still answers: %s", m, rec.Body.String())
+		}
+	}
+	serve(h, "POST", "/generate-data-range", rangeBody("2025-10-25", "2026-12-05"))
+	serve(h, "GET", "/busyness-data", "")
+	before := readTree(t, testCSVDir)
+	after := readTree(t, dir)
+	if len(after) != len(before) {
+		t.Errorf("CSV directory changed: %v", keys(after))
+	}
+	if _, err := os.Stat("gym-data.json"); err == nil {
+		t.Error("gym-data.json exists in the package directory")
+	}
+}
+
+func TestSecurityHeaders(t *testing.T) {
+	_, h := hardenedApp(t)
+	for _, target := range []string{"/dashboard.html", "/status", "/data/index.json", "/nope"} {
+		rec := serve(h, "GET", target, "")
+		want := map[string]string{
+			"Content-Security-Policy":      contentSecurityPolicy,
+			"X-Content-Type-Options":       "nosniff",
+			"Referrer-Policy":              "no-referrer",
+			"Cross-Origin-Opener-Policy":   "same-origin",
+			"Cross-Origin-Resource-Policy": "same-origin",
+		}
+		for k, v := range want {
+			if got := rec.Header().Get(k); got != v {
+				t.Errorf("%s: %s = %q, want %q", target, k, got, v)
+			}
+		}
+	}
+	for _, part := range []string{"default-src 'none'", "script-src 'self'", "frame-ancestors 'none'", "form-action 'none'", "base-uri 'none'", "connect-src 'self'"} {
+		if !strings.Contains(contentSecurityPolicy, part) {
+			t.Errorf("CSP lacks %s", part)
+		}
+	}
+	// Refused requests carry the headers too.
+	if got := serve(h, "GET", "/status", "", withHost("evil.example")).Header().Get("X-Content-Type-Options"); got != "nosniff" {
+		t.Error("403 for a foreign Host lacks security headers")
+	}
+}
+
+func TestStaticAllowlist(t *testing.T) {
+	_, h := hardenedApp(t)
+	for _, p := range []string{"/gym-config.env", "/server.go", "/go.mod", "/gym-stats-20261205.csv", "/.git/config", "/snapshots/index.json", "/testdata/csv/gym-stats-20261205.csv", "/vendor/CHECKSUMS", "/backup.sh"} {
+		if got := serve(h, "GET", p, "").Code; got != http.StatusNotFound {
+			t.Errorf("GET %s → %d, want 404", p, got)
+		}
+	}
+	if got := serve(h, "GET", "/", "").Code; got != http.StatusFound {
+		t.Errorf("GET / → %d, want 302", got)
+	}
+}
+
+func TestDataEndpoint(t *testing.T) {
+	a, h := hardenedApp(t)
+	cases := []struct{ path, cache string }{
+		{"/data/mode.json", "no-cache"},
+		{"/data/status.json", "no-cache"},
+		{"/data/index.json", "max-age=60"},
+		{"/data/chart/all.json", "max-age=60"},
+		{"/data/chart/year/2026.json", "max-age=60"},
+		{"/data/busyness/month/2026-12.json", "max-age=60"},
+		{"/data/chart/day/2026-12-05.json", "max-age=60"},       // today
+		{"/data/busyness/day/2026-07-18.json", "max-age=86400"}, // long finished
+		{"/data/chart/day/2025-10-25.json", "max-age=86400"},
+	}
+	for _, c := range cases {
+		rec := serve(h, "GET", c.path, "")
+		if rec.Code != 200 {
+			t.Errorf("%s → %d", c.path, rec.Code)
+			continue
+		}
+		if got := rec.Header().Get("Cache-Control"); got != c.cache {
+			t.Errorf("%s Cache-Control = %q, want %q", c.path, got, c.cache)
+		}
+		if got := rec.Header().Get("Content-Type"); got != "application/json" {
+			t.Errorf("%s Content-Type = %q", c.path, got)
+		}
+	}
+	if body := serve(h, "GET", "/data/mode.json", "").Body.String(); strings.TrimSpace(body) != `{"public":false}` {
+		t.Errorf("mode.json = %q", body)
+	}
+	// Yesterday is still "recent".
+	os.WriteFile(filepath.Join(a.snapshots, "chart/day/2026-12-04.json"), []byte("{}\n"), 0o644)
+	if got := serve(h, "GET", "/data/chart/day/2026-12-04.json", "").Header().Get("Cache-Control"); got != "max-age=60" {
+		t.Errorf("yesterday Cache-Control = %q, want max-age=60", got)
+	}
+	for _, p := range []string{"/data/", "/data/chart/", "/data/foo.json", "/data/chart/day/2026-7-18.json", "/data/chart/week/2026-01.json", "/data/chart/day/2020-01-01.json", "/data/..%2fgym-config.env", "/data/index.json.bak"} {
+		if got := serve(h, "GET", p, "").Code; got == 200 {
+			t.Errorf("GET %s → 200, want refusal", p)
+		}
+	}
+	if got := serve(h, "POST", "/data/index.json", "{}").Code; got == 200 {
+		t.Error("POST /data/index.json accepted")
+	}
+}
+
+func TestDataEndpointRefusesSymlinks(t *testing.T) {
+	a, h := hardenedApp(t)
+	secret := filepath.Join(t.TempDir(), "secret.txt")
+	os.WriteFile(secret, []byte("API_TOKEN=nope"), 0o600)
+	idx := filepath.Join(a.snapshots, "index.json")
+	os.Remove(idx)
+	os.Symlink(secret, idx)
+	if rec := serve(h, "GET", "/data/index.json", ""); rec.Code == 200 || strings.Contains(rec.Body.String(), "API_TOKEN") {
+		t.Errorf("symlinked snapshot served: %d %q", rec.Code, rec.Body.String())
+	}
+	other := t.TempDir()
+	os.MkdirAll(filepath.Join(other, "day"), 0o755)
+	os.WriteFile(filepath.Join(other, "day", "2026-07-18.json"), []byte(`{"x":1}`), 0o644)
+	os.RemoveAll(filepath.Join(a.snapshots, "busyness"))
+	os.Symlink(other, filepath.Join(a.snapshots, "busyness"))
+	if got := serve(h, "GET", "/data/busyness/day/2026-07-18.json", "").Code; got == 200 {
+		t.Error("snapshot served through a symlinked directory")
+	}
+}
+
+func TestCheckLoopbackAddr(t *testing.T) {
+	for _, ok := range []string{"127.0.0.1:8822", "localhost:8822", "[::1]:8822", "127.0.0.1:0"} {
+		if err := checkLoopbackAddr(ok); err != nil {
+			t.Errorf("%s refused: %v", ok, err)
+		}
+	}
+	for _, bad := range []string{":8822", "0.0.0.0:8822", "[::]:8822", "203.0.113.7:8822", "example.com:8822", "127.0.0.1", "8822", "127.0.0.1:99999"} {
+		if err := checkLoopbackAddr(bad); err == nil {
+			t.Errorf("%s accepted", bad)
+		}
+	}
+}
+
+func TestServerLimits(t *testing.T) {
+	s := newHTTPServer("127.0.0.1:0", http.NotFoundHandler())
+	if s.ReadHeaderTimeout <= 0 || s.ReadTimeout <= 0 || s.WriteTimeout <= 0 || s.IdleTimeout <= 0 {
+		t.Errorf("missing timeouts: %+v", s)
+	}
+	if s.MaxHeaderBytes <= 0 || s.MaxHeaderBytes > 64<<10 {
+		t.Errorf("MaxHeaderBytes = %d", s.MaxHeaderBytes)
+	}
+}
+
+func TestRefreshSnapshotsOnlyWhenChanged(t *testing.T) {
+	dir := copyCSVs(t)
+	a := newTestApp(t, dir)
+	var last *dataset
+	var day string
+	a.refreshSnapshots(&last, &day)
+	idx := filepath.Join(a.snapshots, "index.json")
+	st1, err := os.Stat(idx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := last
+	a.refreshSnapshots(&last, &day)
+	if last != first {
+		t.Error("unchanged CSVs re-exported")
+	}
+	// A new reading in today's file triggers a new export.
+	f, _ := os.OpenFile(filepath.Join(dir, "gym-stats-20261205.csv"), os.O_APPEND|os.O_WRONLY, 0)
+	f.WriteString("2026-12-05 14:40:39,+0200,1,Alpha Wall,11,success,\"\"\n")
+	f.Close()
+	a.refreshSnapshots(&last, &day)
+	if last == first {
+		t.Fatal("changed CSV not re-exported")
+	}
+	b, _ := os.ReadFile(filepath.Join(a.snapshots, "status.json"))
+	if !strings.Contains(string(b), `"latest":"2026-12-05T14:40:39+02:00"`) {
+		t.Errorf("status.json not refreshed: %s", b)
+	}
+	_ = st1
 }
