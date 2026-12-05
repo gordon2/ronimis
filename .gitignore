@@ -4,6 +4,10 @@ gym-config.env
 # Generated data files
 gym-data.json
 gym-stats-*.csv
+# ...except the small made-up samples the tests use.
+!testdata/csv/gym-stats-*.csv
+/snapshots/
+/site/
 
 # Compiled binaries
 gym-server

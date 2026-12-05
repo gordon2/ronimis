@@ -1,36 +1,323 @@
 #!/bin/bash
-# Back up the collected CSVs to the orphan 'data' branch of the origin repo.
-# Runs from anywhere (uses absolute paths). The 'data' branch holds only CSVs,
-# kept separate from main so code history stays clean. gym-config.env (the token)
-# is never copied. Safe to run repeatedly — it only commits/pushes when CSVs changed.
-set -e
+# Upload the collected CSVs to the public data repository and ask GitHub to
+# rebuild the public site.
+#
+# Run hourly by the com.ronimis.gym-backup LaunchAgent (installed by
+# deploy-local.sh); safe to run by hand and repeatedly. Each run:
+#   1. keeps a git working copy of gordon2/ronimis-data (branch main) in the
+#      runtime folder; a working copy of the old 'data' branch is switched over
+#      in place, and a fresh clone is only checked out after its tree passed
+#      the same check the site build uses;
+#   2. copies the runtime folder's flat gym-stats-YYYYMMDD.csv files into
+#      YYYY/gym-stats-YYYYMMDD.csv (moving any files still at the top level),
+#      as one commit and only when something changed;
+#   3. refuses the commit and the push if the added lines contain a secret value
+#      from gym-config.env or a credential-looking pattern (nothing is printed
+#      but the pattern name and the file);
+#   4. pushes with its own deploy key only, never with a personal key and never
+#      with --force, also re-trying a push that failed earlier;
+#   5. after a successful push, triggers the site build (workflow_dispatch)
+#      with the token in $HOME/.config/ronimis/github-dispatch.header.
+# gym-config.env itself is never copied.
+set -euo pipefail
 
 RT="$HOME/Library/Application Support/ronimis"
 BK="$RT/.backup-data"
-REMOTE="ssh://git@github.com/gordon2/ronimis.git"
+CONFIG="$RT/gym-config.env"
+REMOTE="ssh://git@github.com/gordon2/ronimis-data.git"
+BRANCH="main"
+DISPATCH_HEADER="$HOME/.config/ronimis/github-dispatch.header"
+DISPATCH_URL="https://api.github.com/repos/gordon2/ronimis/actions/workflows/pages.yml/dispatches"
+COMMIT_MESSAGE="Update gym stats"
+MAX_FILE=$((20 * 1024 * 1024))
+MAX_TOTAL=$((500 * 1024 * 1024))
+# Never true in a CSV of counts: any hit stops the push.
+PATTERNS=(Authorization Bearer Cookie PHPSESSID laravel_session XSRF API_KEY 'token=')
+SECRET_KEYS=" API_TOKEN API_KEY PHPSESSID XSRF_TOKEN LARAVEL_SESSION "
+
+# UTC and a fixed message: commits do not reveal the machine's time zone.
+export TZ=UTC
+# No user or system git config, no prompts, a neutral identity.
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 GIT_LITERAL_PATHSPECS=1
+export GIT_AUTHOR_NAME=ronimis-backup GIT_AUTHOR_EMAIL=backup@ronimis.invalid
+export GIT_COMMITTER_NAME=ronimis-backup GIT_COMMITTER_EMAIL=backup@ronimis.invalid
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
+# Only the deploy key: -F /dev/null keeps ~/.ssh/config (and the personal key
+# it names) out, and no agent is asked. IdentityFile is given with -o, not -i:
+# ssh silently drops a missing -i file and falls back to the default keys
+# (~/.ssh/id_ed25519 and so on), while -o IdentityFile stays the only one.
+# git runs this through sh, which expands $HOME there.
+DEPLOY_KEY="$HOME/.ssh/ronimis_data_deploy"
+export GIT_SSH_COMMAND='ssh -F /dev/null -o IdentityFile="$HOME/.ssh/ronimis_data_deploy" -o IdentitiesOnly=yes -o IdentityAgent=none -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$HOME/.ssh/known_hosts"'
+
+log() { echo "backup $(date -u '+%Y-%m-%dT%H:%M:%SZ'): $*"; }
+die() { log "ERROR: $*"; exit 1; }
+g() { git -c core.symlinks=false -c core.hooksPath=/dev/null -C "$BK" "$@"; }
+safe() {
+  local s=${1:0:200}
+  printf '%s' "${s//[^A-Za-z0-9._\/-]/?}"
+}
+
+tmpd=""
+newclone=""
+dirty=0
+on_exit() {
+  local rc=$1
+  if [ "$rc" -ne 0 ] && [ "$dirty" = 1 ]; then
+    g reset -q --hard HEAD || true
+    log "working copy reset to the last commit"
+  fi
+  [ -z "$tmpd" ] || rm -rf "$tmpd"
+  [ -z "$newclone" ] || rm -rf "$newclone"
+}
+trap 'on_exit $?' EXIT
+tmpd=$(mktemp -d "${TMPDIR:-/tmp}/ronimis-backup.XXXXXX")
+
+# check_tree <ls-tree -r -l -z output> <allow-flat 0|1>
+# The same rules as scripts/fetch-data.sh: regular files only (100644), named
+# YYYY/gym-stats-YYYYMMDD.csv in their own year's folder, at most 20 MiB each
+# and 500 MiB together. With allow-flat, top-level gym-stats-YYYYMMDD.csv (the
+# old layout) are accepted too.
+check_tree() {
+  local tree=$1 flat=$2 rec meta path mode type obj size extra year date name total=0 count=0 seen=" "
+  local re_path='^(20[0-9][0-9])/(gym-stats-(20[0-9]{6})\.csv)$'
+  local re_flat='^(gym-stats-(20[0-9]{6})\.csv)$'
+  local re_obj='^[0-9a-f]{40}([0-9a-f]{24})?$'
+  while IFS= read -r -d '' rec; do
+    meta=${rec%%$'\t'*}
+    path=${rec#*$'\t'}
+    [ "$meta" != "$rec" ] || die "malformed tree entry"
+    read -r mode type obj size extra <<< "$meta"
+    [ "$mode" = 100644 ] && [ "$type" = blob ] ||
+      die "not a regular file: $(safe "$path") ($(safe "$mode $type"))"
+    [[ $obj =~ $re_obj ]] || die "bad object id for $(safe "$path")"
+    [[ $size =~ ^[0-9]+$ ]] || die "unknown size for $(safe "$path")"
+    [ -z "$extra" ] || die "malformed tree entry for $(safe "$path")"
+    if [[ $path =~ $re_path ]]; then
+      year=${BASH_REMATCH[1]} name=${BASH_REMATCH[2]} date=${BASH_REMATCH[3]}
+      [ "$year" = "${date:0:4}" ] || die "file is not in its year's folder: $(safe "$path")"
+    elif [ "$flat" = 1 ] && [[ $path =~ $re_flat ]]; then
+      name=${BASH_REMATCH[1]}
+    else
+      die "unexpected path: $(safe "$path")"
+    fi
+    case $seen in *" $name "*) die "file present twice: $(safe "$name")" ;; esac
+    seen="$seen$name "
+    [ "$size" -le "$MAX_FILE" ] || die "file over 20 MiB: $(safe "$path")"
+    total=$((total + size))
+    [ "$total" -le "$MAX_TOTAL" ] || die "data over 500 MiB in total"
+    count=$((count + 1))
+  done < "$tree"
+  [ "$count" -gt 0 ] || die "no data files in the tree"
+}
+
+# The secret values of gym-config.env, one per line, with their JSON- and
+# URL-escaped forms. Parsed as KEY=value lines, never sourced. Only bash
+# builtins touch the values: they never appear in a process's arguments or
+# environment, and they leave this function only through a pipe.
+secret_values() {
+  local line key val v i c h u l LC_ALL=C
+  [ -f "$CONFIG" ] || return 0
+  while IFS= read -r line || [ -n "$line" ]; do
+    line=${line%$'\r'}
+    line=${line#"${line%%[![:space:]]*}"}
+    case $line in export[[:space:]]*) line=${line#export}; line=${line#"${line%%[![:space:]]*}"} ;; esac
+    case $line in *=*) ;; *) continue ;; esac
+    key=${line%%=*}
+    key=${key//[[:space:]]/}
+    case $SECRET_KEYS in *" $key "*) ;; *) continue ;; esac
+    val=${line#*=}
+    val=${val#"${val%%[![:space:]]*}"}
+    val=${val%"${val##*[![:space:]]}"}
+    if [ ${#val} -ge 2 ]; then
+      case $val in \"*\" | \'*\') val=${val:1:${#val}-2} ;; esac
+    fi
+    [ ${#val} -ge 8 ] || continue
+    printf '%s\n' "$val"
+    v=${val//\\/\\\\}
+    v=${v//\"/\\\"}
+    printf '%s\n' "$v"
+    printf '%s\n' "${v//\//\\/}"
+    u="" l=""
+    for ((i = 0; i < ${#val}; i++)); do
+      c=${val:i:1}
+      case $c in
+        [A-Za-z0-9._~-]) u+=$c l+=$c ;;
+        *) printf -v h '%%%02X' "'$c"; u+=$h
+           printf -v h '%%%02x' "'$c"; l+=$h ;;
+      esac
+    done
+    printf '%s\n%s\n' "$u" "$l"
+  done < "$CONFIG"
+}
+
+# check_secrets <diff selector...>: the added lines of `git diff <selector>`
+# must contain no secret value and no credential pattern; otherwise stop.
+check_secrets() {
+  local f p nvals hits=0
+  [ -f "$CONFIG" ] || die "$CONFIG not found: cannot check for secrets, not pushing"
+  nvals=$(secret_values | wc -l | tr -d ' ')
+  g diff --no-renames --name-only -z "$@" > "$tmpd/files"
+  while IFS= read -r -d '' f; do
+    g diff --no-renames --text -U0 "$@" -- "$f" |
+      awk '/^@@/ { h = 1; next } h && /^\+/ { print substr($0, 2) }' > "$tmpd/added"
+    if [ "$nvals" -gt 0 ] && grep -q -F -f <(secret_values) "$tmpd/added"; then
+      log "secret check: a value from gym-config.env in $(safe "$f")"
+      hits=$((hits + 1))
+    fi
+    for p in "${PATTERNS[@]}"; do
+      if grep -q -i -F -e "$p" "$tmpd/added"; then
+        log "secret check: pattern '$p' in $(safe "$f")"
+        hits=$((hits + 1))
+      fi
+    done
+  done < "$tmpd/files"
+  [ "$hits" -eq 0 ] || die "secret check failed: nothing is pushed until the owner has looked"
+}
+
+dispatch() {
+  local perm code
+  if [ ! -f "$DISPATCH_HEADER" ] || [ -L "$DISPATCH_HEADER" ]; then
+    log "site build not triggered: no token file"
+    return 0
+  fi
+  perm=$(ls -ln "$DISPATCH_HEADER" | cut -c2-10)
+  if [ ! -O "$DISPATCH_HEADER" ] || { [ "$perm" != "rw-------" ] && [ "$perm" != "r--------" ]; }; then
+    log "site build not triggered: the token file must be owned by you with mode 0600"
+    return 0
+  fi
+  code=$(curl -q -sS --proto =https --max-time 30 -o /dev/null -w '%{http_code}' -X POST \
+    -H @"$DISPATCH_HEADER" -H 'Accept: application/vnd.github+json' \
+    -d '{"ref":"main"}' "$DISPATCH_URL") || true
+  if [ "$code" = 204 ]; then
+    log "site build triggered"
+  else
+    log "dispatch failed: HTTP ${code:-000}"
+  fi
+}
+
+[ -d "$RT" ] || die "runtime folder not found"
+if [ -L "$BK" ]; then die "working copy path is a symlink"; fi
+[ -f "$DEPLOY_KEY" ] && [ ! -L "$DEPLOY_KEY" ] || die "deploy key ~/.ssh/ronimis_data_deploy not found: nothing done"
+
+# --- 1. Working copy ----------------------------------------------------------
 
 if [ ! -d "$BK/.git" ]; then
-  rm -rf "$BK"
-  mkdir -p "$BK"
-  cd "$BK"
-  git init -q
-  git remote add origin "$REMOTE"
-  git config user.name "gym-backup"
-  git config user.email "gym-backup@ronimis.local"
-  if git fetch -q origin data 2>/dev/null; then
-    git checkout -q -b data origin/data
-  else
-    git checkout -q --orphan data
-  fi
+  [ ! -e "$BK" ] || die "the working copy folder exists but is not a git working copy"
+  newclone=$(mktemp -d "$RT/.backup-data.XXXXXX")
+  git -c core.symlinks=false -c core.hooksPath=/dev/null clone --quiet --no-checkout \
+    --single-branch --branch "$BRANCH" --no-tags "$REMOTE" "$newclone/wc"
+  git -C "$newclone/wc" ls-tree -r -l -z --full-tree HEAD > "$tmpd/tree"
+  check_tree "$tmpd/tree" 1
+  git -c core.symlinks=false -c core.hooksPath=/dev/null -C "$newclone/wc" read-tree --reset -u HEAD
+  mv "$newclone/wc" "$BK"
+  rm -rf "$newclone"
+  newclone=""
+  log "cloned the data repository"
 fi
 
-cd "$BK"
-cp "$RT"/gym-stats-*.csv "$BK"/ 2>/dev/null || true
-git add -A
-if git diff --cached --quiet; then
-  echo "backup: no changes"
-else
-  git commit -q -m "Backup $(date '+%Y-%m-%d %H:%M')"
-  git push -q -u origin data
-  echo "backup: pushed $(ls "$BK"/gym-stats-*.csv 2>/dev/null | wc -l | tr -d ' ') files"
+# The configured value itself (get-url would expand url.*.insteadOf).
+url=$(g config --get remote.origin.url || true)
+if [ -z "$url" ]; then
+  g remote add origin "$REMOTE"
+elif [ "$url" != "$REMOTE" ]; then
+  g remote set-url origin "$REMOTE"
+  log "switched the working copy to the data repository"
 fi
+current=$(g symbolic-ref --quiet --short HEAD) || die "working copy is not on a branch"
+if [ "$current" != "$BRANCH" ]; then
+  if g rev-parse --verify --quiet "refs/heads/$BRANCH" > /dev/null; then
+    die "both '$current' and '$BRANCH' exist locally; not guessing which to keep"
+  fi
+  g branch -m "$current" "$BRANCH"
+  g branch --unset-upstream 2> /dev/null || true
+  log "renamed the local branch '$current' to '$BRANCH'"
+fi
+
+fetched=0
+if g fetch --quiet --no-tags origin "+refs/heads/$BRANCH:refs/remotes/origin/$BRANCH"; then
+  fetched=1
+else
+  log "fetch failed; committing locally, the push is retried next run"
+fi
+if g rev-parse --verify --quiet "refs/remotes/origin/$BRANCH" > /dev/null; then
+  g merge-base --is-ancestor "refs/remotes/origin/$BRANCH" HEAD ||
+    die "origin/$BRANCH is not an ancestor of the local $BRANCH: history diverged, nothing is pushed"
+fi
+
+# --- 2. Layout and fresh files -------------------------------------------------
+
+dirty=1
+re_flat='^gym-stats-(20[0-9]{6})\.csv$'
+
+ensure_year_dir() {
+  local dir="$BK/$1"
+  if [ -e "$dir" ] || [ -L "$dir" ]; then
+    [ -d "$dir" ] && [ ! -L "$dir" ] || die "$(safe "$1") in the working copy is not a plain folder"
+  else
+    mkdir "$dir"
+  fi
+}
+
+# Files still at the top level (old layout) move into their year's folder.
+moved=0
+g ls-files -z > "$tmpd/tracked"
+while IFS= read -r -d '' f; do
+  case $f in */*) continue ;; esac
+  [[ $f =~ $re_flat ]] || continue
+  year=${BASH_REMATCH[1]:0:4}
+  [ -f "$BK/$f" ] && [ ! -L "$BK/$f" ] || die "$(safe "$f") in the working copy is not a regular file"
+  ensure_year_dir "$year"
+  if [ -e "$BK/$year/$f" ] || [ -L "$BK/$year/$f" ]; then
+    die "$(safe "$f") exists both at the top level and in $year/"
+  fi
+  g mv -- "$f" "$year/$f"
+  moved=$((moved + 1))
+done < "$tmpd/tracked"
+[ "$moved" -eq 0 ] || log "moved $moved files into year folders"
+
+# Fresh files from the runtime folder.
+added=()
+for src in "$RT"/gym-stats-*.csv; do
+  name=${src##*/}
+  [[ $name =~ $re_flat ]] || continue
+  [ -f "$src" ] && [ ! -L "$src" ] || die "$(safe "$name") in the runtime folder is not a regular file"
+  year=${BASH_REMATCH[1]:0:4}
+  ensure_year_dir "$year"
+  dest="$BK/$year/$name"
+  if [ -e "$dest" ] || [ -L "$dest" ]; then
+    [ -f "$dest" ] && [ ! -L "$dest" ] || die "$year/$(safe "$name") in the working copy is not a regular file"
+  fi
+  cmp -s "$src" "$dest" || cp "$src" "$dest"
+  added+=("$year/$name")
+done
+[ "${#added[@]}" -eq 0 ] || g add -- "${added[@]}"
+
+newcommit=0
+if g diff --cached --quiet; then
+  log "no changes"
+else
+  g ls-tree -r -l -z --full-tree "$(g write-tree)" > "$tmpd/tree"
+  check_tree "$tmpd/tree" 0
+  check_secrets --cached
+  g commit --quiet --no-verify -m "$COMMIT_MESSAGE"
+  newcommit=1
+  log "committed"
+fi
+dirty=0
+
+# --- 3. Push and trigger the site build ---------------------------------------
+
+if [ "$fetched" != 1 ]; then
+  exit 0
+fi
+ahead=$(g rev-list --count "refs/remotes/origin/$BRANCH..HEAD")
+if [ "$ahead" -eq 0 ]; then
+  exit 0
+fi
+# Everything that is about to become public, including commits made before
+# this check existed.
+check_secrets "refs/remotes/origin/$BRANCH" HEAD
+g push --quiet origin "HEAD:refs/heads/$BRANCH" || die "push failed; retried next run"
+log "pushed $ahead commit(s)$([ "$newcommit" = 1 ] || echo ' (retry)')"
+dispatch
