@@ -11,7 +11,10 @@ echo "Deploying to ${SERVER_USER}@${SERVER_IP}..."
 
 # Upload application files
 echo "Uploading application files..."
-scp server.go gym-stats-collector.sh dashboard.html busyness.html ${SERVER_USER}@${SERVER_IP}:/home/${SERVER_USER}/ronimis/
+# The server is built as a package on the host: go.mod and every non-test .go file.
+GO_FILES=$(ls *.go | grep -v '_test\.go$')
+# A relative remote path is resolved against the remote user's home directory.
+scp go.mod $GO_FILES gym-stats-collector.sh dashboard.html busyness.html ${SERVER_USER}@${SERVER_IP}:ronimis/
 
 # Upload service files
 echo "Uploading service files..."
