@@ -7,8 +7,8 @@ Wants=network-online.target
 User=dmytro
 WorkingDirectory=/home/dmytro/ronimis
 EnvironmentFile=-/home/dmytro/ronimis/gym-config.env
-ExecStartPre=/usr/local/go/bin/go build -o gym-server server.go
-ExecStart=/home/dmytro/ronimis/gym-server
+ExecStartPre=/usr/local/go/bin/go build -o gym-server .
+ExecStart=/home/dmytro/ronimis/gym-server -addr 127.0.0.1:8822
 Restart=always
 RestartSec=5s
 # Hardening (kept minimal so /home is usable)
