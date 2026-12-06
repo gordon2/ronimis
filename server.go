@@ -464,9 +464,6 @@ func (a *app) addFileToZip(zipWriter *zip.Writer, e csvEntry) error {
 	}
 	header.Name = e.name
 	header.Method = zip.Deflate
-	// The entry's MS-DOS date and time are written in Modified's zone: Tallinn,
-	// not the machine's.
-	header.Modified = info.ModTime().In(tallinnLoc)
 	writer, err := zipWriter.CreateHeader(header)
 	if err != nil {
 		return err

@@ -624,9 +624,10 @@ func TestRefreshSnapshotsOnlyWhenChanged(t *testing.T) {
 	_ = st1
 }
 
-// TestDownloadCSVsUsesTallinnTime: the zip's file name and its entries'
-// times are in Tallinn time, whatever the machine's zone is.
-func TestDownloadCSVsUsesTallinnTime(t *testing.T) {
+// TestDownloadCSVsIgnoresMachineZone: the zip's file name is in Tallinn time
+// and its entries' times in UTC (zip.FileInfoHeader stores UTC), whatever the
+// machine's zone is.
+func TestDownloadCSVsIgnoresMachineZone(t *testing.T) {
 	for _, zone := range machineZones {
 		t.Run(zone, func(t *testing.T) {
 			setMachineZone(t, zone)
@@ -661,8 +662,8 @@ func TestDownloadCSVsUsesTallinnTime(t *testing.T) {
 			for _, f := range zr.File {
 				// Modified carries the entry's MS-DOS wall clock in the zone
 				// that its UTC extended timestamp implies.
-				if got := f.Modified.Format("2006-01-02 15:04:05 -07:00"); got != "2026-12-05 13:04:06 +02:00" {
-					t.Errorf("%s: modified %s, want Tallinn time 2026-12-05 13:04:06 +02:00", f.Name, got)
+				if got := f.Modified.Format("2006-01-02 15:04:05 -07:00"); got != "2026-12-05 11:04:06 +00:00" {
+					t.Errorf("%s: modified %s, want UTC 2026-12-05 11:04:06 +00:00", f.Name, got)
 				}
 			}
 		})
