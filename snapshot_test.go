@@ -64,13 +64,18 @@ func exportTo(t *testing.T, csvDir string) string {
 // With a fixed "now" every byte is deterministic, generatedAt included.
 // Regenerate after an intended change with: go test -run TestExportGolden -update
 func TestExportGolden(t *testing.T) {
-	got := readTree(t, exportTo(t, testCSVDir))
 	if *update {
 		os.RemoveAll(testSnapshotDir)
 		if err := exportSnapshots(testCSVDir, testSnapshotDir, testNow); err != nil {
 			t.Fatal(err)
 		}
 	}
+	checkExportGolden(t)
+}
+
+func checkExportGolden(t *testing.T) {
+	t.Helper()
+	got := readTree(t, exportTo(t, testCSVDir))
 	want := readTree(t, testSnapshotDir)
 	for rel, b := range want {
 		if g, ok := got[rel]; !ok {
@@ -193,6 +198,11 @@ func handlerRequestFor(t *testing.T, rel string, meta BusynessResponse) (method,
 // normalizeHandler). The two declared behaviour changes are covered by
 // TestStatusPicksNewestFileByName and TestChartKeepsFileOrderForEqualTimestamps.
 func TestHandlersMatchMainReference(t *testing.T) {
+	checkHandlersMatchMainReference(t)
+}
+
+func checkHandlersMatchMainReference(t *testing.T) {
+	t.Helper()
 	h := newTestApp(t, testCSVDir).routes()
 	ref := readTree(t, testGoldenDir)
 	var meta BusynessResponse
@@ -212,6 +222,37 @@ func TestHandlersMatchMainReference(t *testing.T) {
 		if got := normalizeHandler(rec.Body.Bytes()); !bytes.Equal(got, normalizeHandler(want)) {
 			t.Errorf("%s: response differs from main's handler", rel)
 		}
+	}
+}
+
+// setMachineZone makes name the machine's zone (time.Local) for the rest of
+// the test.
+func setMachineZone(t *testing.T, name string) {
+	t.Helper()
+	loc, err := time.LoadLocation(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := time.Local
+	time.Local = loc
+	t.Cleanup(func() { time.Local = old })
+}
+
+// machineZones are zones other than Tallinn's, on both sides of it and at
+// the date line, so the outcome does not depend on where the test runs.
+var machineZones = []string{"UTC", "America/New_York", "Asia/Tokyo", "Pacific/Kiritimati"}
+
+// TestOutputIgnoresMachineZone: the snapshots and the handler responses are
+// the same bytes whatever the machine's zone is. The samples include both
+// summer/winter switch days, where the year and all-time charts once split the
+// bucket that starts at midnight in two on machines outside Tallinn.
+func TestOutputIgnoresMachineZone(t *testing.T) {
+	for _, zone := range machineZones {
+		t.Run(zone, func(t *testing.T) {
+			setMachineZone(t, zone)
+			checkExportGolden(t)
+			checkHandlersMatchMainReference(t)
+		})
 	}
 }
 
