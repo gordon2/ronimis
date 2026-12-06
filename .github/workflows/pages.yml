@@ -1,0 +1,92 @@
+# Build the public site from the tip of main and the public data repository,
+# then publish it to GitHub Pages.
+#
+# Started by the data upload after each successful push (workflow_dispatch),
+# by pushes to main, or by hand. There is deliberately no schedule (GitHub
+# turns schedules off in quiet repositories) and no pull_request trigger.
+# Only GitHub-owned actions, pinned to full commit SHAs.
+name: Publish site
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions: {}
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      GOTOOLCHAIN: local
+    steps:
+      # A re-run of an old run, or a run on any other ref, publishes nothing.
+      - name: Only the current tip of main is published
+        run: |
+          if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "Refusing to build $GITHUB_REF: only refs/heads/main is published." >&2
+            exit 1
+          fi
+          tip=$(GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 \
+            git ls-remote https://github.com/gordon2/ronimis.git refs/heads/main | cut -f1)
+          if [ -z "$tip" ] || [ "$tip" != "$GITHUB_SHA" ]; then
+            echo "Refusing to build $GITHUB_SHA: the tip of main is ${tip:-unknown}." >&2
+            exit 1
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Checked-out commit is the verified one
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      # Tests and the binary come first, before any data is fetched.
+      - name: Go tests
+        run: go test ./...
+
+      - name: Script tests
+        run: scripts/test/run.sh
+
+      - name: Build the server binary
+        run: go build -o "$RUNNER_TEMP/gym-server" .
+
+      - name: Fetch and check the data
+        run: scripts/fetch-data.sh "$RUNNER_TEMP/csv"
+
+      - name: Build and check the site
+        run: scripts/build-site.sh "$RUNNER_TEMP/gym-server" "$RUNNER_TEMP/csv" site
+
+      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          path: site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

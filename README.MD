@@ -16,9 +16,25 @@ A complete gym occupancy monitoring system with data collection, web dashboard, 
 
 3. Build and start the web server:
 ```bash
-go build -o gym-server server.go
-./gym-server 8822
+go build -o gym-server .
+./gym-server            # listens on 127.0.0.1:8822; -addr to change, loopback only
 ```
+
+**Local dashboard.** `gym-server` listens on this machine only: the address
+comes from the `-addr` flag (default `127.0.0.1:8822`), and the server refuses
+any address outside loopback. Other websites open in the browser can neither
+read the dashboard's data nor start a recalculation: there is no CORS, the
+server checks the `Host` header, rejects cross-origin requests and sends
+security headers (CSP and others). `deploy-local.sh` installs the config file
+with mode 600 and runs the data upload at login and every hour.
+
+**Snapshots.** `gym-server -export <dir> -csv-dir <csv dir>` writes the
+ready-made JSON files the pages read (`index.json`, `status.json`, `chart/…`,
+`busyness/…` — per day, month, year and for all time) and exits. The local
+server keeps the same files up to date in `./snapshots` (at start, and every 2
+minutes when new data has arrived) and serves them under `/data/`. The export
+reads only regular `gym-stats-YYYYMMDD.csv` files — no symlinks, at most 20 MB
+per file and 500 MB in total.
 
 ### Linux server (systemd)
 Place the files from directory `services` to `/etc/systemd/system/`
@@ -45,7 +61,7 @@ Install — or update after editing the repo:
 ```
 It builds the server, copies code + config into the runtime folder (data CSVs
 there are left untouched), writes the LaunchAgents (collector, dashboard server,
-daily backup), and (re)loads them.
+hourly data upload), and (re)loads them.
 Dashboard: http://localhost:8822/dashboard.html
 
 Manage:
@@ -65,11 +81,92 @@ pauses collection (the process is frozen and resumes on wake, leaving a gap in t
 data for that window). A logout also stops the agents until the next login. To
 collect gap-free on a laptop, keep the Mac awake with something like **Amphetamine**.
 
-### Backups
-CSV history is backed up to the repo's **`data` branch** (kept separate from `main`
-so code history stays clean). `backup.sh` commits the runtime CSVs and pushes to
-`origin/data`; the `com.ronimis.gym-backup` LaunchAgent (installed by
-`deploy-local.sh`) runs it at load and daily at 03:30. Restore with `git checkout data`.
+### Data upload
+The CSVs are uploaded to a separate public repository,
+[gordon2/ronimis-data](https://github.com/gordon2/ronimis-data) (branch `main`,
+one folder per year: `2026/gym-stats-20261205.csv`; the runtime folder stays
+flat). `backup.sh` does it; the `com.ronimis.gym-backup` LaunchAgent (installed
+by `deploy-local.sh`) runs it at load and every hour. Each run:
+
+- commits only when something changed, with a neutral author, UTC times and a
+  fixed message;
+- refuses to commit or push if the new lines contain a value from
+  `gym-config.env` (read the way the collector reads it, with `source` in a
+  throwaway subshell, and line by line as well) or credential-looking text (the log names only the pattern
+  and the file) — the uploads then stay stopped until someone looks;
+- before a push, checks every outgoing commit on its own: a single parent, made
+  by the upload script, only regular CSV files in the expected places, and no
+  such text in its new lines or its message;
+- pushes with its own deploy key only (`~/.ssh/ronimis_data_deploy`, never a
+  personal key, never `--force`), and retries a failed push on the next run;
+- stops if the data repository's history is not an ancestor of the local one;
+- after a successful push, asks GitHub to rebuild the public site (see below).
+
+To restore: `git clone https://github.com/gordon2/ronimis-data.git`.
+
+## Public site
+
+A read-only copy of the dashboard is published at
+**https://gordon2.github.io/ronimis/**, for anyone with the link (no password).
+It is refreshed about once an hour.
+
+```
+Mac: collector → CSVs → local dashboard (127.0.0.1 only)
+ └ backup.sh, hourly
+     ├ git fetch; git push only with something new (deploy key)
+     │                          ────→ gordon2/ronimis-data (raw CSVs, YYYY/...)
+     └ after a push: workflow_dispatch (token)
+                                ────→ gordon2/ronimis: .github/workflows/pages.yml
+                                       tests → server binary → fetch + check data
+                                       → JSON snapshots → check site → GitHub Pages
+```
+
+- Nothing on the internet connects to the Mac. It only calls out: once an hour
+  a `git fetch` from the data repository (SSH, deploy key); when there is
+  something to push (new data, or a push that failed last time), also the push
+  and one request that starts the site build. The very first run clones the
+  data repository before that fetch.
+- This repository holds no key or token that can write to it. The build reads
+  the data repository anonymously.
+- The data repository is untrusted input. `scripts/fetch-data.sh` never checks
+  it out: it accepts only regular files named `YYYY/gym-stats-YYYYMMDD.csv` in
+  their own year's folder, within size limits, and extracts them into a flat
+  folder. `scripts/build-site.sh` publishes an exact list of files and fails on
+  anything else or on forbidden strings, so a bad build leaves the previous site
+  up. The tests for both are in `scripts/test/` and run in the workflow before
+  any data is fetched.
+- Only the current tip of `main` is published; the workflow uses only GitHub's
+  own actions, pinned to commit SHAs, with minimal permissions.
+
+**Pages.** `dashboard.html` and `busyness.html` are static and use only relative
+addresses, so the same files work at `http://localhost:8822/` and under a
+sub-path such as `https://gordon2.github.io/ronimis/`. At start each page reads
+`data/mode.json`: `{"public": true}` on the published site (day / month / year /
+all, a link to the raw data repository, freshness in the header) and
+`{"public": false}` from the local server (additionally a custom From/To range
+and CSV download). All numbers come from the JSON files under `data/`. Chart.js
+and its two plugins are vendored in `vendor/` at fixed versions (checksums in
+`vendor/CHECKSUMS`), and a Content-Security-Policy meta tag allows scripts only
+from the site itself.
+
+**One-time setup on the Mac.**
+- Deploy key: `ssh-keygen -t ed25519 -f ~/.ssh/ronimis_data_deploy -N '' -C ronimis-data-deploy`
+  (no passphrase: the LaunchAgent runs unattended); its public part is added to
+  `gordon2/ronimis-data` as a deploy key with write access. `github.com` must be
+  in `~/.ssh/known_hosts` (host keys are checked strictly).
+- Build token: a fine-grained token for `gordon2/ronimis` only, with
+  "Actions: Read and write", saved as the single line
+  `Authorization: Bearer <token>` in `~/.config/ronimis/github-dispatch.header`
+  (mode 0600, folder 0700). Without that file the upload still works; the site is
+  just not rebuilt. An expired token shows up in the upload log as
+  `dispatch failed: HTTP 401`, and on the site as growing data age.
+
+**Turning it off.**
+- Site: repository settings → Pages → Unpublish, or disable the "Publish site"
+  workflow — the site is gone within minutes.
+- Uploads: `launchctl bootout gui/$(id -u)/com.ronimis.gym-backup`.
+- Access: delete the deploy key in `gordon2/ronimis-data` and revoke the token —
+  the Mac can then no longer change anything on GitHub.
 
 ## Components
 
@@ -86,7 +183,8 @@ so code history stays clean). `backup.sh` commits the runtime CSVs and pushes to
 - **Busyness**: `busyness.html` (`/busyness.html`) - Typical-busyness heatmap by weekday × hour, per location, with an All-data / year / month switcher. Averages readings in the selected period into one "typical week" (data from `GET /busyness-data`). Has a **Counter / Est. people inside** toggle — see *What the counter measures* below
 - **Linux deploy**: `deploy.sh` - Uploads source and restarts the systemd services on the remote server
 - **macOS always-on**: `deploy-local.sh` - Installs/updates the collector + dashboard as launchd services running from a runtime folder outside `~/Documents`
-- **Backup**: `backup.sh` - Commits the collected CSVs to the repo's `data` branch and pushes (run daily by a launchd agent)
+- **Data upload**: `backup.sh` - Uploads the collected CSVs to `gordon2/ronimis-data` and triggers the site build (run hourly by a launchd agent)
+- **Public site**: `.github/workflows/pages.yml`, `scripts/fetch-data.sh`, `scripts/build-site.sh` - Build the static copy from the data repository and publish it to GitHub Pages
 
 Both pages are **theme-aware** (a 🌙/☀️ toggle, remembered across pages and following the OS by default) and **responsive + installable as a PWA** (`manifest.json` + `icon.svg`/`icon-192.png`/`icon-512.png`).
 
@@ -101,7 +199,7 @@ Expected CSV columns:
 - `location_name` - Human readable gym name
 - `user_count` - Current occupancy count
 - `status` - API response status (success/error)
-- `response` - Raw JSON response
+- `response` - Raw JSON response; empty on errors (an error body could echo request details, and the CSVs are public)
 
 ## Timezones (read before touching timestamps)
 
@@ -162,6 +260,11 @@ averages), which also backs the busyness heatmap.
 
 ## Endpoints
 
+All of these exist on the local server only; the public site has just the
+static files and the snapshots.
+
+- `GET /data/...` - the snapshots (see *Snapshots* above) and `data/mode.json`
+  (`{"public":false}` locally).
 - `GET /busyness-data[?month=YYYY-MM | ?from=YYYY-MM-DD&to=YYYY-MM-DD]` - per-gym
   weekday × hour averages, samples, per-location peak, available months, data span.
 - `GET /status` - most recent reading, its age in seconds, and current per-gym
@@ -170,11 +273,10 @@ averages), which also backs the busyness heatmap.
 - `POST /generate-data-range {from,to}` - builds the time-series chart data; wide
   ranges are averaged into time buckets (adaptive, ~1200 points/series) and the
   result is cached per range + newest-CSV mtime.
-- `POST /generate-data` - same for today's file.
 - `GET /download-csvs` - all `gym-stats-*.csv` as a zip.
 
-Static assets are served from an **allowlist** (the two pages, `manifest.json` and
-the icons); `/` redirects to the dashboard. Everything else in the working
+Static assets are served from an **allowlist** (the pages, their scripts,
+`manifest.json`, the icons and `vendor/`); `/` redirects to the dashboard. Everything else in the working
 directory — notably `gym-config.env` with the API token, the raw CSVs and the
 binary — returns 404, and there is no directory listing. Use `/download-csvs` to
 get the data. Keep this in mind if you add a new asset: it must be added to
@@ -184,3 +286,7 @@ get the data. Keep this in mind if you add a new asset: it must be added to
 
 `go test` covers the fiddly logic: timezone conversion (UTC ↔ Europe/Tallinn),
 adaptive bucket selection, and downsampling.
+
+`scripts/test/run.sh` tests the publishing scripts (`fetch-data.sh`,
+`build-site.sh`, `backup.sh`, the collector's error rows) against local
+repositories and made-up configuration only — no network, no real config.

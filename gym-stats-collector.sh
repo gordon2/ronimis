@@ -148,7 +148,9 @@ collect_data_legacy() {
             echo "$timestamp,$timezone,$location_id,$location_name,$user_count,success,\"$body\"" >> "$log_file"
             echo "  -> Users: $user_count"
         else
-            echo "$timestamp,$timezone,$location_id,$location_name,error,$http_code,\"$body\"" >> "$log_file"
+            # The response column stays empty on errors: an error body can echo
+            # back request details, and these CSVs are published.
+            echo "$timestamp,$timezone,$location_id,$location_name,error,$http_code,\"\"" >> "$log_file"
             echo "  -> ERROR: HTTP $http_code"
 
             # If auth error, remind user to update tokens
