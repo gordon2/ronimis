@@ -1,6 +1,8 @@
 package main
 
 import (
+	"archive/zip"
+	"bytes"
 	"math"
 	"net/http"
 	"os"
@@ -620,4 +622,49 @@ func TestRefreshSnapshotsOnlyWhenChanged(t *testing.T) {
 		t.Errorf("status.json not refreshed: %s", b)
 	}
 	_ = st1
+}
+
+// TestDownloadCSVsUsesTallinnTime: the zip's file name and its entries'
+// times are in Tallinn time, whatever the machine's zone is.
+func TestDownloadCSVsUsesTallinnTime(t *testing.T) {
+	for _, zone := range machineZones {
+		t.Run(zone, func(t *testing.T) {
+			setMachineZone(t, zone)
+			dir := copyCSVs(t)
+			modTime := time.Date(2026, 12, 5, 13, 4, 6, 0, tallinnLoc)
+			entries, err := os.ReadDir(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, e := range entries {
+				if err := os.Chtimes(filepath.Join(dir, e.Name()), modTime, modTime); err != nil {
+					t.Fatal(err)
+				}
+			}
+			a := newTestApp(t, dir)
+			a.now = func() time.Time { return testNow.In(time.Local) } // like time.Now
+			rec := serve(a.routes(), "GET", "/download-csvs", "")
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status %d", rec.Code)
+			}
+			want := `attachment; filename="gym-stats-5-dec-2026_15-00-00.zip"`
+			if got := rec.Header().Get("Content-Disposition"); got != want {
+				t.Errorf("Content-Disposition = %q, want %q", got, want)
+			}
+			zr, err := zip.NewReader(bytes.NewReader(rec.Body.Bytes()), int64(rec.Body.Len()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(zr.File) == 0 {
+				t.Fatal("empty zip")
+			}
+			for _, f := range zr.File {
+				// Modified carries the entry's MS-DOS wall clock in the zone
+				// that its UTC extended timestamp implies.
+				if got := f.Modified.Format("2006-01-02 15:04:05 -07:00"); got != "2026-12-05 13:04:06 +02:00" {
+					t.Errorf("%s: modified %s, want Tallinn time 2026-12-05 13:04:06 +02:00", f.Name, got)
+				}
+			}
+		})
+	}
 }

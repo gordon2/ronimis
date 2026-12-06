@@ -88,9 +88,15 @@ func pickBucketMinutes(from, to time.Time) int {
 	return ladder[len(ladder)-1]
 }
 
-// downsampleDatasets averages each series into fixed buckets aligned to local
+// downsampleDatasets averages each series into fixed buckets aligned to Tallinn
 // midnight. Empty buckets are dropped so gaps are preserved. bucketMinutes <= 2
 // returns the data unchanged (raw 2-minute readings).
+//
+// Points are parsed in Tallinn, never in time.Local: time.Parse keeps an offset
+// in the machine's zone only when that zone uses it, and gives a fixed zone
+// otherwise. On a machine outside Tallinn the readings either side of a
+// summer/winter switch then carried +03:00 and +02:00 fixed zones, and the
+// bucket that starts at midnight split into two keys.
 func downsampleDatasets(datasets []Dataset, bucketMinutes int) []Dataset {
 	if bucketMinutes <= 2 {
 		return datasets
@@ -107,7 +113,7 @@ func downsampleDatasets(datasets []Dataset, bucketMinutes int) []Dataset {
 		var keys []string
 
 		for _, p := range ds.Data {
-			t, err := time.Parse("2006-01-02T15:04:05Z07:00", p.X)
+			t, err := time.ParseInLocation("2006-01-02T15:04:05Z07:00", p.X, tallinnLoc)
 			if err != nil {
 				continue
 			}
@@ -422,8 +428,8 @@ func (a *app) downloadCSVsHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// File name like "gym-stats-1-sep-2025_00-00-00.zip"
-	now := time.Now()
+	// File name like "gym-stats-1-sep-2025_00-00-00.zip", in Tallinn time.
+	now := a.now().In(tallinnLoc)
 	filename := fmt.Sprintf("gym-stats-%d-%s-%d_%02d-%02d-%02d.zip",
 		now.Day(), strings.ToLower(now.Month().String()[:3]), now.Year(), now.Hour(), now.Minute(), now.Second())
 	w.Header().Set("Content-Type", "application/zip")
@@ -458,6 +464,9 @@ func (a *app) addFileToZip(zipWriter *zip.Writer, e csvEntry) error {
 	}
 	header.Name = e.name
 	header.Method = zip.Deflate
+	// The entry's MS-DOS date and time are written in Modified's zone: Tallinn,
+	// not the machine's.
+	header.Modified = info.ModTime().In(tallinnLoc)
 	writer, err := zipWriter.CreateHeader(header)
 	if err != nil {
 		return err
