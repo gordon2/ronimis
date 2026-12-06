@@ -127,6 +127,15 @@
     }
     #tip .big { font-weight: 600; font-size: 13px; }
     [hidden] { display: none !important; }
+    .asof { font-size: 12px; color: var(--text-2); font-variant-numeric: tabular-nums; }
+    .fresh { display: inline-block; margin-top: 6px; font-size: 12px; padding: 3px 10px; border-radius: 999px; font-weight: 600; cursor: default; }
+    .fresh .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; vertical-align: middle; }
+    .fresh-live { background: #e7f7ed; color: #127a3e; }
+    .fresh-live .dot { background: #16a34a; }
+    .fresh-delayed { background: #fdf4e3; color: #8a5a00; }
+    .fresh-delayed .dot { background: #e0a106; }
+    .fresh-stale { background: #fdeaea; color: #a41c1c; }
+    .fresh-stale .dot { background: #dc2626; }
     .note-inline { margin-left: 6px; }
     .note { color: var(--muted); font-size: 12px; margin-top: 18px; }
     .theme-toggle { background: var(--surface); color: var(--text); border: 1px solid var(--border); border-radius: 8px; width: 36px; height: 32px; cursor: pointer; font-size: 15px; line-height: 1; flex: none; }
@@ -141,6 +150,8 @@
       <div>
         <h1>Typical Gym Busyness</h1>
         <p class="sub">How busy each gym usually is, by weekday and hour.</p>
+        <span id="freshness" class="fresh"></span>
+        <span id="asof" class="asof"></span>
       </div>
       <div style="display:flex;align-items:center;gap:10px;">
         <a class="back" href="dashboard.html">← Occupancy over time</a>

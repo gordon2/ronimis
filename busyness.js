@@ -383,6 +383,88 @@ document.addEventListener('mouseout', e => {
 
 GymTheme.onChange(() => { if (payload) render(); });
 
+// ---- data freshness (same note and badge as the dashboard header) ----
+const TZ = 'Europe/Tallinn';
+// Freshness thresholds, seconds: [live below, delayed below] — beyond that, stalled.
+const FRESH_PUBLIC = [90 * 60, 3 * 3600];
+const FRESH_LOCAL = [5 * 60, 30 * 60];
+let isPublic = true; // safest default until data/mode.json says otherwise
+
+function formatAge(s) {
+  if (s < 60) return s + 's';
+  if (s < 3600) return Math.floor(s / 60) + 'm';
+  if (s < 86400) { const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60); return h + 'h' + (m ? ' ' + m + 'm' : ''); }
+  const d = Math.floor(s / 86400), h = Math.floor((s % 86400) / 3600); return d + 'd' + (h ? ' ' + h + 'h' : '');
+}
+function formatAgeMinutes(s) {
+  if (s < 60) return 'just now';
+  const m = Math.floor(s / 60);
+  if (m < 120) return m + ' min ago';
+  return formatAge(s) + ' ago';
+}
+const tallinnFmt = new Intl.DateTimeFormat('en-GB', { timeZone: TZ, weekday: 'short', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+// Hour:minute of an instant on the Tallinn wall clock, independent of the browser's zone.
+function tallinnHHMM(ms) {
+  const o = {};
+  tallinnFmt.formatToParts(new Date(ms)).forEach(p => { o[p.type] = p.value; });
+  return o.hour + ':' + o.minute;
+}
+// data/status.json carries "latest" as an RFC 3339 timestamp with an offset.
+function latestMs(status) {
+  if (!status || typeof status.latest !== 'string' || !status.latest) return null;
+  const t = Date.parse(status.latest);
+  return isNaN(t) ? null : t;
+}
+function statusAgeSeconds(status) {
+  const t = latestMs(status);
+  if (t == null) return null;
+  return Math.max(0, Math.round((Date.now() - t) / 1000));
+}
+
+function setFreshness(cls, label, title) {
+  const f = $('freshness');
+  f.className = 'fresh ' + cls;
+  f.replaceChildren(el('span', 'dot'), document.createTextNode(label));
+  f.title = title || '';
+}
+
+async function getFresh(path) {
+  const res = await fetch(path, { cache: 'no-store' });
+  if (res.status === 404) return null;
+  if (!res.ok) throw new Error('HTTP ' + res.status);
+  return res.json();
+}
+
+async function loadMode() {
+  try {
+    const m = await getFresh('data/mode.json');
+    isPublic = !(m && m.public === false);
+  } catch (e) { isPublic = true; }
+}
+
+async function pollStatus() {
+  const asof = $('asof');
+  try {
+    const s = await getFresh('data/status.json');
+    const age = statusAgeSeconds(s);
+    if (age == null) {
+      setFreshness('fresh-stale', 'No data collected', '');
+      asof.textContent = '';
+    } else {
+      const [liveBelow, delayedBelow] = isPublic ? FRESH_PUBLIC : FRESH_LOCAL;
+      let cls, label;
+      if (age < liveBelow) { cls = 'fresh-live'; label = 'Live'; }
+      else if (age < delayedBelow) { cls = 'fresh-delayed'; label = 'Delayed'; }
+      else { cls = 'fresh-stale'; label = 'Collection stalled'; }
+      setFreshness(cls, label, (s.locations || []).map(l => l.name + ': ' + l.count).join('   ·   '));
+      asof.textContent = 'Data as of ' + tallinnHHMM(latestMs(s)) + ' (Tallinn) · ' + formatAgeMinutes(age);
+    }
+  } catch (e) {
+    setFreshness('fresh-stale', 'status unavailable', '');
+    asof.textContent = '';
+  }
+}
+
 async function init() {
   try {
     const idx = await fetchSnapshot('data/index.json');
@@ -391,3 +473,6 @@ async function init() {
   await load();
 }
 init();
+loadMode().then(pollStatus);
+// Local data moves every couple of minutes; the published copy about hourly.
+setInterval(pollStatus, 60000);
