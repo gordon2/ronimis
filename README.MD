@@ -168,19 +168,49 @@ from the site itself.
 - Access: delete the deploy key in `gordon2/ronimis-data` and revoke the token —
   the Mac can then no longer change anything on GitHub.
 
+## Maintenance
+
+What may need attention, and when.
+
+- **Build token.** It was created with a 366-day expiry. When it expires, the
+  upload log shows `dispatch failed: HTTP 401` and the data age on the site keeps
+  growing. Renew it: a new token with the same permissions, saved to the same
+  file (see *One-time setup*).
+- **Data size limits.** One CSV may be at most 20 MiB and all CSVs together at
+  most 500 MiB, set in three places: `MAX_FILE` / `MAX_TOTAL` in
+  `scripts/fetch-data.sh` and in `backup.sh`, and `maxCSVFileBytes` /
+  `maxCSVTotalBytes` in `snapshot.go`. The data is now about 72 MiB and grows by
+  about 110 MB a year, so the total limit is reached in roughly 4 years. At the
+  limit the hourly upload, the site build and the local dashboard's snapshot
+  refresh all stop. Raise the limits ahead of time, in all three places.
+- **GitHub Actions.** The actions in `.github/workflows/pages.yml` are pinned to
+  commit SHAs (the repository requires it) and never update themselves. Update
+  them when GitHub warns that a runtime is deprecated (warnings in a run, or a
+  failure e-mail). Dependabot cannot help: the repository rules forbid creating
+  branches for everyone but the admin. Update by editing the workflow with the
+  new SHAs, and check that the actions nested inside them are pinned too.
+- **Vendored Chart.js and plugins.** Update the files in `vendor/` together with
+  `vendor/CHECKSUMS`.
+- **After any change in the repository,** update the local copy with
+  `./deploy-local.sh`. Every run triggers one extra, out-of-schedule upload
+  (the upload agent runs at load); this is harmless.
+- **Failures.** GitHub e-mails about failed builds if Actions notifications are
+  enabled in the account settings. The freshness badge on the site shows when
+  collection has stopped.
+
 ## Components
 
 - **Data Collection**: `gym-stats-collector.sh` - Polls the four gym locations every 2 minutes (primary `climbers_in_all` API, with a legacy per-location fallback) into daily CSVs
 - **Web Server**: `server.go` - Serves the pages and the JSON/data endpoints
 - **Dashboard**: `dashboard.html` (`/dashboard.html`) - Occupancy-over-time chart with:
-  - a month/year switcher, a day stepper (◀ / ▶ with the date shown, plus Today), manual From/To, and CSV download
+  - a month/year switcher and a day stepper (◀ / ▶ with the date shown, plus Today); manual From/To and CSV download exist in local mode only
   - adaptive downsampling so wide ranges stay readable and fast
-  - a **data-freshness badge** (Live / Delayed / Collection stalled, by age)
+  - a **data-freshness badge** (Live / Delayed / Collection stalled, by age; the same badge is on the busyness page)
   - a **"Gyms" chip row** doing double duty: each chip shows that gym's live count and how it compares to its typical level for the current weekday+hour, and clicking it shows/hides that gym's line on the chart (remembered; hidden gyms keep their live count legible). It replaces the chart legend, so there is nothing to scroll to
   - a **loading overlay** on the chart while a range is fetched
   - an **Insights panel** per gym (busiest/quietest day, busiest hour, best time to go, typical peak)
   - shareable URLs (`?month=YYYY-MM`, `?year=YYYY`, `?day=YYYY-MM-DD`, `?from=YYYY-MM-DD&to=YYYY-MM-DD`, `?period=all`) with browser Back/Forward support
-- **Busyness**: `busyness.html` (`/busyness.html`) - Typical-busyness heatmap by weekday × hour, per location, with an All-data / year / month switcher. Averages readings in the selected period into one "typical week" (data from `GET /busyness-data`). Has a **Counter / Est. people inside** toggle — see *What the counter measures* below
+- **Busyness**: `busyness.html` (`/busyness.html`) - Typical-busyness heatmap by weekday × hour, per location, with an All-data / year / month switcher. Averages readings in the selected period into one "typical week". In both modes the page reads the snapshots `data/busyness/{all,year/YYYY,month/YYYY-MM}.json`, not `GET /busyness-data`. The header shows the same freshness badge as the dashboard and a "Data as of HH:MM (Tallinn) · N min ago" note, from `data/status.json`. Has a **Counter / Est. people inside** toggle — see *What the counter measures* below
 - **Linux deploy**: `deploy.sh` - Uploads source and restarts the systemd services on the remote server
 - **macOS always-on**: `deploy-local.sh` - Installs/updates the collector + dashboard as launchd services running from a runtime folder outside `~/Documents`
 - **Data upload**: `backup.sh` - Uploads the collected CSVs to `gordon2/ronimis-data` and triggers the site build (run hourly by a launchd agent)
@@ -224,6 +254,21 @@ rows already written, and logs a warning for anything it does not recognise
 rather than guessing silently. Its tests assert absolute instants and pass under
 any `TZ`.
 
+**Second lesson: chart times.** The year and all-time charts parsed each point's
+time with `time.Parse` (RFC 3339). Go keeps an offset as the machine's zone only
+when that zone uses the same offset at that instant, and otherwise substitutes a
+fixed zone. On a machine outside Tallinn, readings either side of a summer/winter
+switch got `+03:00` and `+02:00` fixed zones, so the bucket starting at midnight
+split into two keys. The site build on GitHub (the runner is in UTC) caught it:
+the golden tests failed. `downsampleDatasets` now uses `time.ParseInLocation`
+with the Tallinn zone. `TestOutputIgnoresMachineZone` runs the golden files with
+`time.Local` replaced by several zones.
+
+Rule for future changes: do not parse timestamps that carry an offset or zone
+with `time.Parse`, which depends on the machine's zone; parse them in the
+Tallinn zone. Test any new time-handling
+code with the machine's zone replaced.
+
 ## What the counter measures (important)
 
 The gyms count arrivals and **never exits**: a visitor drops off the counter
@@ -255,8 +300,10 @@ The **Insights panel** on the dashboard summarises the selected period per gym:
 busiest and quietest weekday, busiest hour, the best time to go (the quietest hour
 that is still within the gym's active window), and the typical peak. The **"Right
 now"** strip compares each gym's live count to its typical count for the current
-weekday+hour. Both are computed from `GET /busyness-data` (weekday × hour
-averages), which also backs the busyness heatmap.
+weekday+hour. Both are computed from weekday × hour averages. The Insights panel
+reads the `data/busyness/…` snapshots, or `GET /busyness-data` for a custom
+From/To range (local mode); "Right now" always reads `data/busyness/all.json`.
+The same snapshots back the busyness heatmap.
 
 ## Endpoints
 
@@ -268,8 +315,9 @@ static files and the snapshots.
 - `GET /busyness-data[?month=YYYY-MM | ?from=YYYY-MM-DD&to=YYYY-MM-DD]` - per-gym
   weekday × hour averages, samples, per-location peak, available months, data span.
 - `GET /status` - most recent reading, its age in seconds, and current per-gym
-  counts (backs the freshness badge and the "Right now" strip; reads only the
-  latest CSV so it is cheap to poll).
+  counts (the snapshot `data/status.json` has the same fields except the age, and is what the
+  freshness badge and the "Right now" strip read; reads only the latest CSV so it
+  is cheap to poll).
 - `POST /generate-data-range {from,to}` - builds the time-series chart data; wide
   ranges are averaged into time buckets (adaptive, ~1200 points/series) and the
   result is cached per range + newest-CSV mtime.
