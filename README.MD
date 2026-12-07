@@ -177,12 +177,12 @@ What may need attention, and when.
   growing. Renew it: a new token with the same permissions, saved to the same
   file (see *One-time setup*).
 - **Data size limits.** One CSV may be at most 20 MiB and all CSVs together at
-  most 500 MiB, set in two places: `MAX_FILE` / `MAX_TOTAL` in
-  `scripts/fetch-data.sh` and `maxCSVFileBytes` / `maxCSVTotalBytes` in
-  `snapshot.go`. The data is now about 72 MiB and grows by about 110 MB a year,
-  so the total limit is reached in roughly 4 years. At the limit both the site
-  build and the local dashboard's snapshot refresh stop. Raise the limits ahead
-  of time, in both places.
+  most 500 MiB, set in three places: `MAX_FILE` / `MAX_TOTAL` in
+  `scripts/fetch-data.sh` and in `backup.sh`, and `maxCSVFileBytes` /
+  `maxCSVTotalBytes` in `snapshot.go`. The data is now about 72 MiB and grows by
+  about 110 MB a year, so the total limit is reached in roughly 4 years. At the
+  limit the hourly upload, the site build and the local dashboard's snapshot
+  refresh all stop. Raise the limits ahead of time, in all three places.
 - **GitHub Actions.** The actions in `.github/workflows/pages.yml` are pinned to
   commit SHAs (the repository requires it) and never update themselves. Update
   them when GitHub warns that a runtime is deprecated (warnings in a run, or a
@@ -264,8 +264,10 @@ the golden tests failed. `downsampleDatasets` now uses `time.ParseInLocation`
 with the Tallinn zone. `TestOutputIgnoresMachineZone` runs the golden files with
 `time.Local` replaced by several zones.
 
-Rule for future changes: never parse times with `time.Parse`; parse them in the
-Tallinn zone. Test any new time-handling code with the machine's zone replaced.
+Rule for future changes: do not parse timestamps that carry an offset or zone
+with `time.Parse`, which depends on the machine's zone; parse them in the
+Tallinn zone. Test any new time-handling
+code with the machine's zone replaced.
 
 ## What the counter measures (important)
 
@@ -298,9 +300,10 @@ The **Insights panel** on the dashboard summarises the selected period per gym:
 busiest and quietest weekday, busiest hour, the best time to go (the quietest hour
 that is still within the gym's active window), and the typical peak. The **"Right
 now"** strip compares each gym's live count to its typical count for the current
-weekday+hour. Both are computed from weekday × hour averages: the
-`data/busyness/…` snapshots, or `GET /busyness-data` for a custom From/To range
-(local mode). The same snapshots back the busyness heatmap.
+weekday+hour. Both are computed from weekday × hour averages. The Insights panel
+reads the `data/busyness/…` snapshots, or `GET /busyness-data` for a custom
+From/To range (local mode); "Right now" always reads `data/busyness/all.json`.
+The same snapshots back the busyness heatmap.
 
 ## Endpoints
 
