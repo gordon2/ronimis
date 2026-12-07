@@ -315,7 +315,7 @@ static files and the snapshots.
 - `GET /busyness-data[?month=YYYY-MM | ?from=YYYY-MM-DD&to=YYYY-MM-DD]` - per-gym
   weekday × hour averages, samples, per-location peak, available months, data span.
 - `GET /status` - most recent reading, its age in seconds, and current per-gym
-  counts (the same fields as the snapshot `data/status.json`, which is what the
+  counts (the snapshot `data/status.json` has the same fields except the age, and is what the
   freshness badge and the "Right now" strip read; reads only the latest CSV so it
   is cheap to poll).
 - `POST /generate-data-range {from,to}` - builds the time-series chart data; wide
